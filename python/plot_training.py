@@ -12,7 +12,7 @@ LOSS_FILE = "loss_metrics.csv"
 
 OUTPUT_DIR = "training_plots"
 
-ROLLING_WINDOW = 100
+ROLLING_WINDOW = 50
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -30,30 +30,71 @@ df = pd.read_csv(METRICS_FILE)
 if df.empty:
     raise ValueError("O arquivo CSV não possui dados.")
 
-# Ordena pelas atualizações globais
-df = df.sort_values("global_step").reset_index(drop=True)
+# Remove linhas sem identificação de episódio.
+df = df.dropna(subset=["episode"])
 
-# Remove possíveis linhas duplicadas
-df = df.drop_duplicates(
-    subset=["global_step"],
-    keep="last"
-)
-
-# Verifica colunas necessárias
-required_columns = [
-    "global_step",
+# Converte as colunas numéricas explicitamente.
+numeric_columns = [
     "episode",
-    "episode_step",
-    "time",
-    "reward_step",
+    "global_step",
+    "steps",
+    "duration",
     "reward_total",
-    "score",
+    "start_stage",
+    "end_stage",
+    "levels_passed",
+    "score_gained",
     "shots",
     "deaths",
-    "levels_passed",
+    "enemy_hits",
+    "enemy_kills",
+    "items_collected",
+    "stuck_seconds",
     "consecutive_levels",
-    "best_streak",
-    "stuck_seconds"
+    "best_consecutive_levels",
+    "movement_distance"
+]
+
+for column in numeric_columns:
+    if column in df.columns:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
+        )
+
+# Verifica se a recompensa foi interpretada corretamente.
+if df["reward_total"].isna().any():
+    print("Atenção: existem valores inválidos em reward_total:")
+    print(df.loc[df["reward_total"].isna()].head())
+
+    raise ValueError(
+        "A coluna reward_total contém valores não numéricos. "
+        "Verifique o cabeçalho e a quantidade de campos do CSV."
+    )
+
+# Mantém os registros na ordem em que foram gravados.
+df = df.reset_index(drop=True)
+
+# Validação das colunas.
+required_columns = [
+    "episode",
+    "global_step",
+    "steps",
+    "duration",
+    "reward_total",
+    "end_reason",
+    "start_stage",
+    "end_stage",
+    "levels_passed",
+    "score_gained",
+    "shots",
+    "deaths",
+    "enemy_hits",
+    "enemy_kills",
+    "items_collected",
+    "stuck_seconds",
+    "consecutive_levels",
+    "best_consecutive_levels"
 ]
 
 missing_columns = [
@@ -70,45 +111,69 @@ if missing_columns:
 # RESUMO DO TREINAMENTO
 # ==========================================
 
-episode_summary = (
-    df.groupby("episode", as_index=False)
-    .last()
-)
-
 print("\nRESUMO DO TREINAMENTO")
 print("=====================")
 
-print(f"Atualizações registradas: {len(df)}")
-print(f"Episódios registrados: {df['episode'].nunique()}")
+print(f"Episódios registrados: {len(df)}")
+print(f"Total de steps: {df['steps'].sum()}")
+print(f"Global step final: {df['global_step'].max()}")
 
 print(
-    f"Maior recompensa por atualização: "
-    f"{df['reward_step'].max():.3f}"
+    f"Maior recompensa por episódio: "
+    f"{df['reward_total'].max():.3f}"
 )
 
 print(
-    f"Recompensa média por atualização: "
-    f"{df['reward_step'].mean():.3f}"
-)
-
-print(
-    f"Maior recompensa acumulada em episódio: "
-    f"{episode_summary['reward_total'].max():.3f}"
+    f"Recompensa média por episódio: "
+    f"{df['reward_total'].mean():.3f}"
 )
 
 print(
     f"Maior sequência de níveis: "
-    f"{df['best_streak'].max()}"
+    f"{df['best_consecutive_levels'].max()}"
 )
 
 print(
     f"Total de níveis concluídos: "
-    f"{episode_summary['levels_passed'].sum()}"
+    f"{df['levels_passed'].sum()}"
 )
 
+print(
+    f"Total de inimigos atingidos: "
+    f"{df['enemy_hits'].sum()}"
+)
+
+print(
+    f"Total de inimigos eliminados: "
+    f"{df['enemy_kills'].sum()}"
+)
+
+print(
+    f"Total de itens coletados: "
+    f"{df['items_collected'].sum()}"
+)
+
+if "movement_distance" in df.columns:
+    print(
+        f"Distância total percorrida: "
+        f"{df['movement_distance'].sum():.2f}"
+    )
+else:
+    print("Distância total percorrida: não disponível")
+
+print(
+    f"Tempo total preso: "
+    f"{df['stuck_seconds'].sum():.2f} segundos"
+)
+
+print("\nMOTIVOS DE FINALIZAÇÃO")
+print(df["end_reason"].value_counts().to_string())
+
 # ==========================================
-# FUNÇÃO PARA SALVAR GRÁFICOS
+# FUNÇÕES AUXILIARES
 # ==========================================
+
+episodes = range(1, len(df) + 1)
 
 def save_plot(title, xlabel, ylabel, filename):
     plt.title(title)
@@ -126,188 +191,277 @@ def save_plot(title, xlabel, ylabel, filename):
     plt.close()
 
 
-# Eixo X comum
-steps = df["global_step"]
+def plot_metric(
+    column,
+    title,
+    ylabel,
+    filename,
+    rolling=False
+):
+    plt.figure(figsize=(12, 5))
+
+    plt.plot(
+        episodes,
+        df[column],
+        alpha=0.35,
+        label=column
+    )
+
+    if rolling:
+        plt.plot(
+            episodes,
+            df[column].rolling(
+                ROLLING_WINDOW,
+                min_periods=1
+            ).mean(),
+            linewidth=2,
+            label=f"Média móvel ({ROLLING_WINDOW} episódios)"
+        )
+
+    save_plot(
+        title,
+        "Episódio",
+        ylabel,
+        filename
+    )
+
 
 # ==========================================
-# 1. RECOMPENSA POR ATUALIZAÇÃO
+# 1. RECOMPENSA TOTAL POR EPISÓDIO
 # ==========================================
 
-plt.figure(figsize=(12, 5))
-
-plt.plot(
-    steps,
-    df["reward_step"],
-    alpha=0.25,
-    label="Recompensa por atualização"
-)
-
-plt.plot(
-    steps,
-    df["reward_step"].rolling(
-        ROLLING_WINDOW,
-        min_periods=1
-    ).mean(),
-    linewidth=2,
-    label=f"Média móvel ({ROLLING_WINDOW} atualizações)"
-)
-
-save_plot(
-    "Evolução da recompensa por atualização",
-    "Global Step",
+plot_metric(
+    "reward_total",
+    "Evolução da recompensa por episódio",
     "Recompensa",
-    "reward.png"
+    "reward.png",
+    rolling=True
 )
 
 # ==========================================
-# 2. RECOMPENSA ACUMULADA POR EPISÓDIO
+# 2. DURAÇÃO DOS EPISÓDIOS
 # ==========================================
 
-plt.figure(figsize=(12, 5))
-
-plt.plot(
-    steps,
-    df["reward_total"],
-    alpha=0.6,
-    label="Recompensa acumulada no episódio"
-)
-
-save_plot(
-    "Recompensa acumulada durante os episódios",
-    "Global Step",
-    "Recompensa acumulada",
-    "reward_total.png"
+plot_metric(
+    "duration",
+    "Duração dos episódios",
+    "Tempo (segundos)",
+    "duration.png",
+    rolling=True
 )
 
 # ==========================================
-# 3. PONTUAÇÃO
+# 3. QUANTIDADE DE STEPS
 # ==========================================
 
-plt.figure(figsize=(12, 5))
-
-plt.plot(
-    steps,
-    df["score"],
-    alpha=0.5,
-    label="Pontuação acumulada no episódio"
+plot_metric(
+    "steps",
+    "Quantidade de steps por episódio",
+    "Steps",
+    "steps.png",
+    rolling=True
 )
 
-save_plot(
-    "Evolução da pontuação",
-    "Global Step",
+# ==========================================
+# 4. PONTUAÇÃO
+# ==========================================
+
+plot_metric(
+    "score_gained",
+    "Pontuação obtida por episódio",
     "Pontuação",
-    "score.png"
+    "score.png",
+    rolling=True
 )
 
 # ==========================================
-# 4. NÍVEIS CONCLUÍDOS
+# 5. NÍVEIS CONCLUÍDOS
 # ==========================================
 
 plt.figure(figsize=(12, 5))
 
 plt.plot(
-    steps,
+    episodes,
     df["levels_passed"],
-    alpha=0.5,
-    label="Níveis concluídos no episódio"
+    alpha=0.4,
+    label="Níveis concluídos"
 )
 
 plt.plot(
-    steps,
-    df["best_streak"],
+    episodes,
+    df["consecutive_levels"],
+    alpha=0.6,
+    label="Sequência de níveis"
+)
+
+plt.plot(
+    episodes,
+    df["best_consecutive_levels"],
     linewidth=2,
     label="Melhor sequência histórica"
 )
 
 save_plot(
     "Progressão nos níveis",
-    "Global Step",
+    "Episódio",
     "Quantidade de níveis",
     "levels.png"
-)
-
-# ==========================================
-# 5. TEMPO DE SOBREVIVÊNCIA
-# ==========================================
-
-plt.figure(figsize=(12, 5))
-
-plt.plot(
-    steps,
-    df["time"],
-    alpha=0.5,
-    label="Tempo decorrido no episódio"
-)
-
-save_plot(
-    "Tempo de sobrevivência",
-    "Global Step",
-    "Tempo (segundos)",
-    "survival_time.png"
 )
 
 # ==========================================
 # 6. MORTES
 # ==========================================
 
-plt.figure(figsize=(12, 5))
-
-plt.plot(
-    steps,
-    df["deaths"],
-    alpha=0.5,
-    label="Mortes no episódio"
-)
-
-save_plot(
-    "Quantidade de mortes",
-    "Global Step",
+plot_metric(
+    "deaths",
+    "Mortes por episódio",
     "Mortes",
-    "deaths.png"
+    "deaths.png",
+    rolling=True
 )
 
 # ==========================================
 # 7. DISPAROS
 # ==========================================
 
-plt.figure(figsize=(12, 5))
-
-plt.plot(
-    steps,
-    df["shots"],
-    alpha=0.5,
-    label="Disparos no episódio"
-)
-
-save_plot(
-    "Atividade de disparos",
-    "Global Step",
+plot_metric(
+    "shots",
+    "Disparos por episódio",
     "Quantidade de disparos",
-    "shots.png"
+    "shots.png",
+    rolling=True
 )
 
 # ==========================================
-# 8. TEMPO PRESO
+# 8. INIMIGOS ATINGIDOS E ELIMINADOS
 # ==========================================
 
 plt.figure(figsize=(12, 5))
 
 plt.plot(
-    steps,
-    df["stuck_seconds"],
+    episodes,
+    df["enemy_hits"],
     alpha=0.5,
-    label="Tempo preso no episódio"
+    label="Inimigos atingidos"
+)
+
+plt.plot(
+    episodes,
+    df["enemy_kills"],
+    alpha=0.7,
+    label="Inimigos eliminados"
 )
 
 save_plot(
-    "Tempo em que o agente ficou preso",
-    "Global Step",
-    "Tempo (segundos)",
-    "stuck.png"
+    "Desempenho contra inimigos",
+    "Episódio",
+    "Quantidade",
+    "enemies.png"
 )
 
 # ==========================================
-# 9. PERDA DO TREINAMENTO
+# 9. ITENS COLETADOS
+# ==========================================
+
+plot_metric(
+    "items_collected",
+    "Itens coletados por episódio",
+    "Itens",
+    "items.png",
+    rolling=True
+)
+
+# ==========================================
+# 10. TEMPO PRESO
+# ==========================================
+
+plot_metric(
+    "stuck_seconds",
+    "Tempo em que o agente ficou preso",
+    "Tempo (segundos)",
+    "stuck.png",
+    rolling=True
+)
+
+# ==========================================
+# 11. DISTÂNCIA PERCORRIDA
+# ==========================================
+
+
+if "movement_distance" in df.columns:
+
+    plot_metric(
+        "movement_distance",
+        "Distância percorrida por episódio",
+        "Distância (pixels)",
+        "movement_distance.png",
+        rolling=True
+    )
+
+else:
+    print(
+        "Coluna movement_distance não encontrada. "
+        "Gráfico de distância não gerado."
+    )
+
+# ==========================================
+# 12. EFICIÊNCIA DOS DISPAROS
+# ==========================================
+
+plt.figure(figsize=(12, 5))
+
+hit_rate = (
+    df["enemy_hits"] / df["shots"].replace(0, float("nan"))
+) * 100
+
+kill_rate = (
+    df["enemy_kills"] / df["shots"].replace(0, float("nan"))
+) * 100
+
+plt.plot(
+    episodes,
+    hit_rate,
+    alpha=0.4,
+    label="Taxa de acerto (%)"
+)
+
+plt.plot(
+    episodes,
+    kill_rate,
+    alpha=0.6,
+    label="Eliminações por disparo (%)"
+)
+
+save_plot(
+    "Eficiência dos disparos",
+    "Episódio",
+    "Percentual (%)",
+    "shooting_efficiency.png"
+)
+
+# ==========================================
+# 13. MOTIVO DE FINALIZAÇÃO
+# ==========================================
+
+plt.figure(figsize=(9, 5))
+
+end_reasons = df["end_reason"].value_counts()
+
+plt.bar(
+    end_reasons.index.astype(str),
+    end_reasons.values,
+    label="Episódios"
+)
+
+save_plot(
+    "Motivos de finalização dos episódios",
+    "Motivo",
+    "Quantidade",
+    "end_reasons.png"
+)
+
+# ==========================================
+# 14. LOSS DO TREINAMENTO PPO
 # ==========================================
 
 if os.path.exists(LOSS_FILE):
@@ -365,6 +519,5 @@ else:
 # ==========================================
 
 print("\nGRÁFICOS GERADOS COM SUCESSO!")
-print("Atualizações analisadas:", len(df))
-print("Episódios analisados:", df["episode"].nunique())
+print("Episódios analisados:", len(df))
 print("Pasta:", OUTPUT_DIR)

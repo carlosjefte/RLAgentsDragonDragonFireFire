@@ -95,6 +95,7 @@ var is_stuck: bool = false
 @onready var _one_way_platform_detector: ShapeCast2D = %OneWayPlatformDetector
 
 @onready var initial_position: Vector2 = global_position
+@onready var controller = $AIController2D
 
 
 # ==================================================
@@ -104,7 +105,17 @@ var is_stuck: bool = false
 func _ready() -> void:
 	_sprite_head.play("normal")
 	_sprite_body.play("idle")
+	Signals.hit_enemy.connect(_hit_enemy)
+	Signals.kill_enemy.connect(_kill_enemy)
 
+
+func _hit_enemy():
+	controller.register_enemy_hit()
+	
+
+func _kill_enemy():
+	controller.register_enemy_killed()
+	
 
 func _process(delta: float) -> void:
 	_update_input_buffers(delta)
@@ -322,6 +333,7 @@ func _shoot_fire_ball() -> void:
 func _register_shot(direction: Vector2) -> void:
 	ai_last_shot_direction = direction
 	ai_shots_fired_total += 1
+	controller.register_shot()
 
 	_time_since_last_fire_spit = 0.0
 

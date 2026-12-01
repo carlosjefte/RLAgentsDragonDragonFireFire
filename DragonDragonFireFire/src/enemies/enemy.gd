@@ -38,6 +38,7 @@ func _update_death_visuals() -> void:
 
 
 func die() -> void:
+	Signals.kill_enemy.emit()
 	var poof_effect : PoofEffect = _POOF_EFFECT_SCENE.instantiate() as PoofEffect
 	get_parent().add_child(poof_effect)
 	poof_effect.global_position = _visuals.global_position

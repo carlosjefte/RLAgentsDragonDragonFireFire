@@ -14,6 +14,8 @@ const MAX_LEVEL_TIME: float = 25.0
 const MAX_OBS_DISTANCE: float = 1000.0
 const MAX_PLAYER_LIVES: float = 3.0
 const ENEMY_DIRECTION_DEADZONE: float = 12.0
+const SHOT_REWARD_CORRECT: float = 0.01
+const SHOT_COST_PER_SHOT: float = 0.02
 
 # ==================================================
 # RECOMPENSAS
@@ -24,7 +26,6 @@ const ENEMY_HIT_REWARD: float = 0.50
 const ENEMY_KILL_REWARD: float = 1.00
 const ITEM_COLLECT_REWARD: float = 0.75
 
-const SHOT_REWARD_CORRECT: float = 0.10
 const SHOT_TARGET_MAX_DISTANCE: float = 500.0
 const SHOT_LANE_TOLERANCE: float = 32.0
 
@@ -78,6 +79,7 @@ var ai_input_down: bool = false
 var pending_event_reward: float = 0.0
 
 func register_enemy_hit() -> void:
+	print("[PlayerAIController] Enemy Hit!")
 	if episode_finished:
 		return
 
@@ -86,6 +88,7 @@ func register_enemy_hit() -> void:
 
 
 func register_enemy_killed() -> void:
+	print("[PlayerAIController] Killed Enemy!")
 	if episode_finished:
 		return
 
@@ -155,7 +158,6 @@ func finish_episode(reason: String = "unknown") -> void:
 	episode_finished = true
 	episode_end_reason = reason
 
-	# Inclui eventos que ainda não foram consumidos pelo get_reward().
 	episode_reward_sum += pending_event_reward
 	pending_event_reward = 0.0
 
@@ -200,6 +202,7 @@ func _get_metrics_path() -> String:
 	return metrics_path
 
 
+
 func _save_episode_metrics() -> void:
 	var path := _get_metrics_path()
 
@@ -226,7 +229,7 @@ func _save_episode_metrics() -> void:
 			"end_reason,start_stage,end_stage,levels_passed," +
 			"score_gained,shots,deaths,enemy_hits,enemy_kills," +
 			"items_collected,stuck_seconds,consecutive_levels," +
-			"best_consecutive_levels"
+			"best_consecutive_levels,movement_distance"
 		)
 
 	var line := "%d,%d,%d,%.4f,%.6f,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.4f,%d,%d,%.2f" % [
@@ -259,7 +262,7 @@ func _save_episode_metrics() -> void:
 		"[TRAINING] Episódio %d salvo no CSV. Recompensa: %.3f | Motivo: %s"
 		% [episode_index, episode_reward_sum, episode_end_reason]
 	)
-
+	
 
 # ==================================================
 # JOGADOR
@@ -749,28 +752,17 @@ func _get_shot_direction_reward() -> float:
 	return 0.0
 
 
-func _update_shot_reward() -> float:
+func register_shot() -> void:
+	episode_shots += 1
 
-	if not is_instance_valid(player):
-		return 0.0
 
-	var current_shots: int = player.ai_shots_fired_total
-
-	if current_shots < last_shots_fired:
-		last_shots_fired = current_shots
-		return 0.0
-
-	var new_shots: int = current_shots - last_shots_fired
-
+func _update_shot_reward(new_shots: int) -> float:
 	if new_shots <= 0:
 		return 0.0
 
-	last_shots_fired = current_shots
+	var reward := -SHOT_COST_PER_SHOT * float(new_shots)
 
-	var reward := 0.0
-
-	for i in range(new_shots):
-		reward += _get_shot_direction_reward()
+	reward += _get_shot_direction_reward()
 
 	return reward
 
@@ -897,6 +889,9 @@ func _update_idle_penalty(delta: float) -> float:
 
 func get_reward() -> float:
 	
+	if episode_finished:
+		return 0.0
+
 	var should_emit_timeout := false
 	player = _get_player_safely()
 
@@ -937,14 +932,7 @@ func get_reward() -> float:
 	# 4. DISPAROS
 	# ----------------------------------------------
 
-	var shots_before := player.ai_shots_fired_total
-
-	reward += _update_shot_reward()
-
-	episode_shots += maxi(
-		0,
-		player.ai_shots_fired_total - shots_before
-	)
+	reward += _update_shot_reward(episode_shots)
 
 	# ----------------------------------------------
 	# 5. DETECÇÃO DE AGENTE PRESO
@@ -1042,10 +1030,13 @@ func reset() -> void:
 	episode_movement_distance = 0.0
 
 	if is_instance_valid(player):
+		last_shots_fired = player.ai_shots_fired_total
 		last_player_position = player.global_position
 		stuck_anchor_position = player.global_position
 	else:
+		last_shots_fired = 0
 		last_player_position = Vector2.ZERO
+		stuck_anchor_position = Vector2.ZERO
 
 	# ----------------------------------------------
 	# MÉTRICAS

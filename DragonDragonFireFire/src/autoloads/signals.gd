@@ -8,6 +8,8 @@ signal play_game_requested()
 signal exit_game_requested()
 
 signal player_died()
+signal hit_enemy()
+signal kill_enemy()
 signal time_over()
 signal transition_to_next_stage_started()
 signal fire_emitted(burn_parameters : BurnParameters)
