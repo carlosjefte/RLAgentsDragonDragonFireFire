@@ -129,6 +129,27 @@ func _jumpstart_stage_music() -> void:
 	MusicPlayer.play_track(MusicPlayer.TRACK_STAGE)
 
 
+func _finish_ai_episode(reason: String) -> void:
+
+	var player: Player = _current_stage.get_player()
+
+	if not is_instance_valid(player):
+		push_warning("[GameScene] Player não encontrado.")
+		return
+
+	var controller = player.get_node_or_null("AIController2D")
+
+	if controller == null:
+		push_warning("[GameScene] AIController2D não encontrado.")
+		return
+
+	if controller.has_method("finish_episode"):
+		print("[GameScene] Finalizando episódio: ", reason)
+		controller.finish_episode(reason)
+	else:
+		push_warning("[GameScene] finish_episode() não existe no controlador.")
+
+
 func _transition_stages() -> void:
 	_cur_state = State.TRANSITIONING
 	GameState.cutscene = true
@@ -204,6 +225,7 @@ func _on_player_died() -> void:
 		return
 
 	_cur_state = State.PLAYER_DEAD
+	_finish_ai_episode("death")
 	SoundPool.play_sound(SoundPool.SOUND_PLAYER_HURT)
 
 	GameState.cutscene = true
@@ -224,7 +246,7 @@ func _on_player_died() -> void:
 		if _is_training_mode():
 			print("[GameScene] Vidas esgotadas no modo treino. Resetando o progresso de fases.")
 			if is_instance_valid(player):
-				var agent_controller = player.find_child("PlayerAIController", true, false)
+				var agent_controller = player.get_node_or_null("AIController2D")
 				if agent_controller and agent_controller.has_method("apply_heavy_penalty"):
 					agent_controller.apply_heavy_penalty()
 			
@@ -241,19 +263,27 @@ func _on_player_died() -> void:
 
 
 func _on_time_over() -> void:
+	if _cur_state == State.PLAYER_DEAD:
+		return
+
+	print("[GameScene] Sinal de tempo esgotado recebido.")
+
 	_cur_state = State.PLAYER_DEAD
+	_finish_ai_episode("timeout")
 	SoundPool.play_sound(SoundPool.SOUND_PLAYER_HURT)
 
 	GameState.cutscene = true
 	_time_controller.set_running(false)
 
-	var player : Player = _current_stage.get_player()
-	_player_cutscene.global_position = player.global_position
+	var player: Player = _current_stage.get_player()
+
+	if is_instance_valid(player):
+		_player_cutscene.global_position = player.global_position
+		player.visible = false
 
 	_player_cutscene.play_body("hurt")
 	_player_cutscene.play_head("invisible")
 	_player_cutscene.visible = true
-	player.visible = false
 
 	if _is_training_mode():
 		GameState.reset_game_state()

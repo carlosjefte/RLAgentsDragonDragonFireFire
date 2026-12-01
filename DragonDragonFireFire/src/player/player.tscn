@@ -69,6 +69,5 @@ collision_mask = 64
 
 [node name="AIController2D" type="Node2D" parent="." unique_id=1558492916]
 script = ExtResource("6_g6k8r")
-metadata/_custom_type_script = "uid://c653qopt5xya"
 
 [connection signal="body_entered" from="EnemyDetectionHitbox" to="." method="_on_enemy_detection_hitbox_body_entered"]

@@ -1,16 +1,16 @@
-[gd_scene load_steps=4 format=3 uid="uid://8d30jhpgc64o"]
+[gd_scene format=3 uid="uid://8d30jhpgc64o"]
 
 [ext_resource type="Script" uid="uid://cyecl4ol6lhyv" path="res://ui/score_label.gd" id="1_dcmab"]
 [ext_resource type="Script" uid="uid://bqd1mtvc33yal" path="res://ui/time_label.gd" id="2_w46tp"]
 [ext_resource type="Script" uid="uid://c0j3o8v7rrh86" path="res://ui/lives_label.gd" id="3_7hrjk"]
 
-[node name="GameUI" type="Control"]
+[node name="GameUI" type="Control" unique_id=175242295]
 layout_mode = 3
 anchors_preset = 0
 offset_right = 320.0
 offset_bottom = 20.0
 
-[node name="Background" type="ColorRect" parent="."]
+[node name="Background" type="ColorRect" parent="." unique_id=1113492303]
 layout_mode = 1
 anchors_preset = 15
 anchor_right = 1.0
@@ -19,7 +19,7 @@ grow_horizontal = 2
 grow_vertical = 2
 color = Color(0, 0, 0, 1)
 
-[node name="ScoreDescriptionLabel" type="Label" parent="Background"]
+[node name="ScoreDescriptionLabel" type="Label" parent="Background" unique_id=602053213]
 layout_mode = 1
 anchors_preset = 5
 anchor_left = 0.5
@@ -32,7 +32,7 @@ grow_horizontal = 2
 theme_override_colors/font_color = Color(0.25490198, 0.38039216, 0.9843137, 1)
 text = "SCORE"
 
-[node name="ScoreLabel" type="Label" parent="Background"]
+[node name="ScoreLabel" type="Label" parent="Background" unique_id=645008855]
 layout_mode = 1
 anchors_preset = 5
 anchor_left = 0.5
@@ -45,7 +45,7 @@ grow_horizontal = 2
 text = "999999"
 script = ExtResource("1_dcmab")
 
-[node name="TimeDescriptionLabel" type="Label" parent="Background"]
+[node name="TimeDescriptionLabel" type="Label" parent="Background" unique_id=74702435]
 layout_mode = 1
 anchors_preset = 5
 anchor_left = 0.5
@@ -59,7 +59,7 @@ theme_override_colors/font_color = Color(0.85882354, 0.25490198, 0.38039216, 1)
 text = "TIME"
 horizontal_alignment = 1
 
-[node name="TimeLabel" type="Label" parent="Background"]
+[node name="TimeLabel" type="Label" parent="Background" unique_id=1643160282]
 layout_mode = 1
 anchors_preset = 5
 anchor_left = 0.5
@@ -72,7 +72,7 @@ grow_horizontal = 2
 text = "99"
 script = ExtResource("2_w46tp")
 
-[node name="LivesDescriptionLabel" type="Label" parent="Background"]
+[node name="LivesDescriptionLabel" type="Label" parent="Background" unique_id=555885749]
 layout_mode = 1
 anchors_preset = 5
 anchor_left = 0.5
@@ -86,7 +86,7 @@ theme_override_colors/font_color = Color(0.31764707, 0.63529414, 0, 1)
 text = "LIVES"
 horizontal_alignment = 2
 
-[node name="LivesLabel" type="Label" parent="Background"]
+[node name="LivesLabel" type="Label" parent="Background" unique_id=977238043]
 layout_mode = 1
 anchors_preset = 5
 anchor_left = 0.5

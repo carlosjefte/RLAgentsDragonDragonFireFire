@@ -218,6 +218,12 @@ if args.resume_model_path is None:
     learning_rate = (
         0.0003 if not args.linear_lr_schedule else linear_schedule(0.0003)
     )
+    policy_kwargs = dict(
+        net_arch=dict(
+            pi=[256, 128, 64],
+            vf=[256, 128, 64]
+        )
+    )
     model: PPO = PPO(
         "MultiInputPolicy",
         env,
@@ -226,6 +232,7 @@ if args.resume_model_path is None:
         n_steps=32,
         tensorboard_log=args.experiment_dir,
         learning_rate=learning_rate,
+        policy_kwargs=policy_kwargs,
     )
 else:
     path_zip = pathlib.Path(args.resume_model_path)
