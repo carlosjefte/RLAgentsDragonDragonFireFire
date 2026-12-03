@@ -32,7 +32,7 @@ A árvore representa os caminhos reais do ZIP original, resumindo os diretórios
 
 ```text
 .
-├── README.md                                      # Este documento (novo)
+├── README.md                                      
 ├── Relatorio_Dragon_Dragon_Fire_Fire.ipynb           # Relatório executável (novo)
 ├── .gitignore
 ├── DragonDragonFireFire/
