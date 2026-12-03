@@ -9,6 +9,7 @@ import sys
 
 import numpy as np
 from gymnasium import spaces
+
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import (
     BaseCallback,
@@ -197,11 +198,13 @@ def save_training_row(path, row):
     for column in TRAINING_METRICS:
         try:
             value = float(clean.get(column, ""))
+
             if math.isfinite(value):
                 clean[column] = value
                 has_metrics = True
             else:
                 clean[column] = ""
+
         except (TypeError, ValueError):
             clean[column] = ""
 
@@ -215,10 +218,9 @@ def save_training_row(path, row):
         ).writerow(clean)
 
 
-def save_episode_row(row):
+def save_episode_row(path, row):
     clean = dict(row)
 
-    # Remove valores numéricos inválidos sem descartar textos.
     for column in EPISODE_COLUMNS:
         value = clean.get(column)
 
@@ -228,57 +230,57 @@ def save_episode_row(row):
 
     data_columns = [
         column for column in EPISODE_COLUMNS
-        if column not in ("experiment_index", "experiment_name", "episode")
+        if column not in (
+            "experiment_index",
+            "experiment_name",
+            "episode",
+        )
     ]
 
-    if not any(clean.get(column) not in (None, "") for column in data_columns):
-        return
+    if not any(
+        clean.get(column) not in (None, "")
+        for column in data_columns
+    ):
+        return False
 
-    with open(
-        args.episode_csv_path,
-        "a",
-        newline="",
-        encoding="utf-8-sig"
-    ) as file:
+    with open(path, "a", newline="", encoding="utf-8-sig") as file:
         csv.DictWriter(
             file,
             fieldnames=EPISODE_COLUMNS
         ).writerow(clean)
 
+    return True
+
 
 # ============================================================
-# PPO COM CAPTURA DAS MÉTRICAS DE TREINAMENTO
+# PPO COM CAPTURA DAS MÉTRICAS
 # ============================================================
 
 class MetricsPPO(PPO):
+
     def train(self):
         super().train()
 
-        callback = getattr(self, "metrics_callback", None)
+        # Não armazenamos callbacks ou ambientes dentro do modelo.
+        # Apenas dados simples, que podem ser serializados.
+        metrics_path = getattr(
+            self,
+            "metrics_csv_path",
+            None
+        )
 
-        if callback is not None:
-            callback.save_after_train()
+        experiment = getattr(
+            self,
+            "metrics_experiment",
+            None
+        )
 
-
-class TrainingMetricsCallback(BaseCallback):
-    """Salva uma linha por atualização do PPO, sem depender dos episódios."""
-
-    def __init__(self, experiment, verbose=0):
-        super().__init__(verbose)
-
-        self.experiment = experiment
-        self.last_saved_update = -1
-
-    def _on_step(self):
-        return True
-
-    def save_after_train(self):
-        updates = int(self.model._n_updates)
-
-        if updates == self.last_saved_update:
+        if metrics_path is None or experiment is None:
             return
 
-        values = self.model.logger.name_to_value
+        updates = int(self._n_updates)
+
+        values = self.logger.name_to_value
 
         logger_keys = {
             "ep_rew_mean": "rollout/ep_rew_mean",
@@ -293,19 +295,18 @@ class TrainingMetricsCallback(BaseCallback):
         }
 
         row = {
-            "experiment_index": self.experiment["index"],
-            "experiment_name": self.experiment["name"],
-            "architecture": self.experiment["description"],
-            "training_epoch": updates // self.model.n_epochs,
-            "timesteps": self.model.num_timesteps,
+            "experiment_index": experiment["index"],
+            "experiment_name": experiment["name"],
+            "architecture": experiment["description"],
+            "training_epoch": updates // self.n_epochs,
+            "timesteps": self.num_timesteps,
             "total_updates": updates,
         }
 
         for column, key in logger_keys.items():
             row[column] = values.get(key, "")
 
-        save_training_row(args.csv_path, row)
-        self.last_saved_update = updates
+        save_training_row(metrics_path, row)
 
 
 # ============================================================
@@ -323,13 +324,52 @@ class EpisodeMetricsCallback(BaseCallback):
         self.episode_count = 0
         self.processed_episodes = set()
 
-        self.columns = EPISODE_COLUMNS
-
     def _init_callback(self):
-        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
+        directory = os.path.dirname(self.csv_path)
 
-        print(
-            f"[CSV] Episódios registrados em: {self.csv_path}"
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+
+        print(f"[CSV] Episódios registrados em: {self.csv_path}")
+
+    def _extract_metrics(self, info):
+        if not isinstance(info, dict):
+            return None
+
+        # Procura os dados em diferentes estruturas do VecEnv.
+        candidates = [
+            info,
+            info.get("final_info"),
+            info.get("terminal_info"),
+        ]
+
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+
+            metrics = candidate.get("episode_metrics")
+
+            if isinstance(metrics, dict):
+                return metrics
+
+            # Algumas versões podem entregar as métricas diretamente.
+            if "reward_total" in candidate and "end_reason" in candidate:
+                return candidate
+
+        return None
+
+    def _episode_fingerprint(self, metrics, env_index):
+        """
+        Identifica um episódio usando os dados efetivamente recebidos.
+        Não depende apenas do contador interno do Godot.
+        """
+        return (
+            env_index,
+            metrics.get("global_step"),
+            metrics.get("steps"),
+            metrics.get("duration"),
+            metrics.get("reward_total"),
+            metrics.get("end_reason"),
         )
 
     def _on_step(self):
@@ -341,44 +381,27 @@ class EpisodeMetricsCallback(BaseCallback):
         infos = self.locals.get("infos", [])
 
         for i, done in enumerate(dones):
-            if not done:
+            if not bool(done):
                 continue
 
             if i >= len(infos):
                 continue
 
-            info = infos[i]
+            metrics = self._extract_metrics(infos[i])
 
-            # Algumas versões do VecEnv colocam os dados finais
-            # dentro de final_info.
-            episode_info = info.get("final_info", info)
-
-            if not isinstance(episode_info, dict):
-                continue
-
-            metrics = episode_info.get("episode_metrics")
-
-            if not isinstance(metrics, dict):
-                continue
-
-            # Identificador do episódio enviado pelo Godot.
-            episode_id = metrics.get("episode")
-
-            if episode_id is None:
-                episode_id = (
-                    metrics.get("global_step"),
-                    metrics.get("steps"),
-                    metrics.get("duration"),
-                    metrics.get("reward_total"),
+            if metrics is None:
+                print(
+                    f"[WARN] Episódio concluído no ambiente {i}, "
+                    "mas episode_metrics não foi encontrado."
                 )
-
-            # Impede registrar novamente os mesmos dados.
-            unique_id = (i, str(episode_id))
-
-            if unique_id in self.processed_episodes:
                 continue
 
-            self.processed_episodes.add(unique_id)
+            fingerprint = self._episode_fingerprint(metrics, i)
+
+            if fingerprint in self.processed_episodes:
+                continue
+
+            self.processed_episodes.add(fingerprint)
             self.episode_count += 1
 
             row = {
@@ -411,11 +434,11 @@ class EpisodeMetricsCallback(BaseCallback):
                 self.csv_path,
                 "a",
                 newline="",
-                encoding="utf-8"
+                encoding="utf-8-sig"
             ) as file:
                 writer = csv.DictWriter(
                     file,
-                    fieldnames=self.columns
+                    fieldnames=EPISODE_COLUMNS
                 )
 
                 if not file_exists or os.path.getsize(self.csv_path) == 0:
@@ -426,6 +449,7 @@ class EpisodeMetricsCallback(BaseCallback):
             print(
                 f"[EPISÓDIO] {self.experiment_name} | "
                 f"Nº {self.episode_count} | "
+                f"Passos: {metrics.get('steps')} | "
                 f"Recompensa: {metrics.get('reward_total')}"
             )
 
@@ -437,8 +461,10 @@ class EpisodeMetricsCallback(BaseCallback):
 # ============================================================
 
 class StopTrainingCallback(BaseCallback):
+
     def __init__(self, signal_path, verbose=1):
         super().__init__(verbose)
+
         self.signal_path = os.path.abspath(signal_path)
 
     def _on_step(self):
@@ -446,12 +472,15 @@ class StopTrainingCallback(BaseCallback):
 
         if os.path.isfile(self.signal_path):
             print("[PARADA] Sinal recebido do Godot.")
+
             STOP_REQUESTED = True
 
             try:
                 os.remove(self.signal_path)
             except OSError as error:
-                print(f"[WARN] Não foi possível remover o sinal: {error}")
+                print(
+                    f"[WARN] Não foi possível remover o sinal: {error}"
+                )
 
             return False
 
@@ -463,23 +492,66 @@ class StopTrainingCallback(BaseCallback):
 # ============================================================
 
 class EpisodeLimitCallback(BaseCallback):
-    def __init__(self, max_episodes, export_dir, experiment_name, verbose=1):
+
+    def __init__(
+        self,
+        max_episodes,
+        export_dir,
+        experiment_name,
+        verbose=1,
+    ):
         super().__init__(verbose)
 
         self.max_episodes = max_episodes
         self.export_dir = export_dir
         self.experiment_name = experiment_name
+
         self.completed_episodes = 0
         self.exported = False
+
+        # Estado anterior de cada ambiente.
+        self.previous_dones = None
 
         os.makedirs(export_dir, exist_ok=True)
 
     def _on_step(self):
-        dones = self.locals.get("dones", [])
+        dones = self.locals.get("dones")
 
-        self.completed_episodes += int(np.sum(dones))
+        if dones is None:
+            return True
+
+        dones = np.asarray(dones, dtype=bool).reshape(-1)
+
+        # Inicializa o estado dos ambientes.
+        if self.previous_dones is None:
+            self.previous_dones = np.zeros_like(dones, dtype=bool)
+
+        # Proteção caso a quantidade de ambientes mude.
+        if len(self.previous_dones) != len(dones):
+            self.previous_dones = np.zeros_like(dones, dtype=bool)
+
+        # Conta somente a transição False -> True.
+        newly_completed = np.logical_and(
+            dones,
+            np.logical_not(self.previous_dones)
+        )
+
+        new_count = int(np.sum(newly_completed))
+
+        if new_count > 0:
+            self.completed_episodes += new_count
+
+            print(
+                f"[CONTADOR] {self.experiment_name}: "
+                f"{self.completed_episodes}/{self.max_episodes} "
+                f"episódios concluídos."
+            )
+
+        # Atualiza o estado para a próxima chamada.
+        self.previous_dones = dones.copy()
 
         if self.completed_episodes >= self.max_episodes:
+
             print(
                 f"[LIMITE] {self.experiment_name}: "
                 f"{self.completed_episodes} episódios concluídos."
@@ -501,7 +573,11 @@ class EpisodeLimitCallback(BaseCallback):
         )
 
         print(f"[ONNX] Exportando: {filename}")
-        export_model_as_onnx(self.model, filename)
+
+        export_model_as_onnx(
+            self.model,
+            filename
+        )
 
 
 # ============================================================
@@ -509,6 +585,7 @@ class EpisodeLimitCallback(BaseCallback):
 # ============================================================
 
 class LevelExportCallback(BaseCallback):
+
     def __init__(
         self,
         export_dir,
@@ -529,6 +606,7 @@ class LevelExportCallback(BaseCallback):
 
     def _on_step(self):
         for info in self.locals.get("infos", []):
+
             if not isinstance(info, dict):
                 continue
 
@@ -537,7 +615,10 @@ class LevelExportCallback(BaseCallback):
                 info.get("current_level", 0)
             )
 
-            if level == 0 and isinstance(info.get("diagnostic_data"), dict):
+            if (
+                level == 0
+                and isinstance(info.get("diagnostic_data"), dict)
+            ):
                 level = info["diagnostic_data"].get("level", 0)
 
             try:
@@ -548,14 +629,20 @@ class LevelExportCallback(BaseCallback):
             if level <= 0:
                 continue
 
-            self.max_level_reached = max(self.max_level_reached, level)
+            self.max_level_reached = max(
+                self.max_level_reached,
+                level
+            )
 
             if self.export_level_interval:
                 milestone = (
                     level // self.export_level_interval
                 ) * self.export_level_interval
 
-                if milestone > self.last_exported_milestone and milestone > 0:
+                if (
+                    milestone > self.last_exported_milestone
+                    and milestone > 0
+                ):
                     self.last_exported_milestone = milestone
                     self._export(milestone)
 
@@ -563,7 +650,10 @@ class LevelExportCallback(BaseCallback):
                 self.target_level is not None
                 and level >= self.target_level
             ):
-                print(f"[NÍVEL] Alvo {self.target_level} alcançado.")
+                print(
+                    f"[NÍVEL] Alvo {self.target_level} alcançado."
+                )
+
                 self._export(level)
                 return False
 
@@ -576,7 +666,11 @@ class LevelExportCallback(BaseCallback):
         )
 
         print(f"[ONNX] Exportando: {filename}")
-        export_model_as_onnx(self.model, filename)
+
+        export_model_as_onnx(
+            self.model,
+            filename
+        )
 
         metrics = {
             "best_level_reached": self.max_level_reached,
@@ -636,7 +730,11 @@ experiment_dir = pathlib.Path(args.experiment_dir)
 experiment_dir.mkdir(parents=True, exist_ok=True)
 
 stop_signal_path = os.path.abspath(args.stop_signal_path)
-os.makedirs(os.path.dirname(stop_signal_path) or ".", exist_ok=True)
+
+os.makedirs(
+    os.path.dirname(stop_signal_path) or ".",
+    exist_ok=True
+)
 
 if os.path.isfile(stop_signal_path):
     os.remove(stop_signal_path)
@@ -651,14 +749,17 @@ export_root = pathlib.Path(
 # ============================================================
 
 def make_callbacks(experiment):
+
     callbacks = [
-        TrainingMetricsCallback(experiment),
         EpisodeMetricsCallback(
             csv_path=args.episode_csv_path,
             experiment_index=experiment["index"],
-            experiment_name=experiment["name"]
+            experiment_name=experiment["name"],
         ),
-        StopTrainingCallback(stop_signal_path),
+
+        StopTrainingCallback(
+            stop_signal_path
+        ),
     ]
 
     export_dir = export_root / experiment["name"]
@@ -677,7 +778,11 @@ def make_callbacks(experiment):
             experiment_dir
             / f"{args.experiment_name}_{experiment['name']}_checkpoints"
         )
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+        checkpoint_dir.mkdir(
+            parents=True,
+            exist_ok=True
+        )
 
         callbacks.append(
             CheckpointCallback(
@@ -710,21 +815,39 @@ def make_callbacks(experiment):
 # ============================================================
 
 def save_experiment_model(model, experiment):
-    model_dir = experiment_dir / "models"
-    model_dir.mkdir(parents=True, exist_ok=True)
 
     if args.save_model_path:
-        model_path = pathlib.Path(args.save_model_path)
+        base_path = pathlib.Path(args.save_model_path)
+
+        if len(EXPERIMENTS) > 1:
+            model_path = (
+                base_path.parent
+                / f"{base_path.stem}_{experiment['name']}"
+                .replace("\\", "/")
+            )
+        else:
+            model_path = base_path
+
     else:
-        model_path = model_dir / (
-            f"{args.experiment_name}_{experiment['index']}_"
-            f"{experiment['name']}.zip"
+        model_path = (
+            pathlib.Path(args.experiment_dir)
+            / "models"
+            / experiment["name"]
+            / f"model_{experiment['name']}"
         )
 
-    model_path.parent.mkdir(parents=True, exist_ok=True)
+    model_path = pathlib.Path(model_path)
+
+    model_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    # SB3 exclui o ambiente da serialização automaticamente.
+    # Não chamar model.set_env(None).
     model.save(str(model_path))
 
-    print(f"[SAVE] Modelo salvo: {model_path}")
+    print(f"[MODEL] Modelo salvo: {model_path}.zip")
 
 
 # ============================================================
@@ -732,15 +855,20 @@ def save_experiment_model(model, experiment):
 # ============================================================
 
 def train_experiment(experiment):
+
     print("\n" + "=" * 60)
+
     print(
-        f"EXPERIMENTO {experiment['index']}/3: "
+        f"EXPERIMENTO {experiment['index']}/{len(EXPERIMENTS)}: "
         f"{experiment['name']}"
     )
+
     print(f"Arquitetura: {experiment['description']}")
+
     print("=" * 60)
 
     marker_path = experiment_dir / "current_experiment.txt"
+
     marker_path.write_text(
         f"{experiment['index']}:{experiment['name']}",
         encoding="utf-8"
@@ -767,13 +895,18 @@ def train_experiment(experiment):
         model_kwargs["policy_kwargs"] = experiment["policy_kwargs"]
 
     model = MetricsPPO(**model_kwargs)
-    callbacks = make_callbacks(experiment)
 
-    # Liga o callback de métricas diretamente ao PPO.
-    for callback in callbacks.callbacks:
-        if isinstance(callback, TrainingMetricsCallback):
-            model.metrics_callback = callback
-            break
+    # São apenas strings e dicionários simples.
+    # Não armazenar callback ou ambiente no modelo.
+    model.metrics_csv_path = args.csv_path
+
+    model.metrics_experiment = {
+        "index": experiment["index"],
+        "name": experiment["name"],
+        "description": experiment["description"],
+    }
+
+    callbacks = make_callbacks(experiment)
 
     if args.max_epochs_per_experiment is not None:
         total_timesteps = (
@@ -793,21 +926,36 @@ def train_experiment(experiment):
         model.learn(
             total_timesteps=total_timesteps,
             callback=callbacks,
-            tb_log_name=f"{args.experiment_name}_{experiment['name']}",
+            tb_log_name=(
+                f"{args.experiment_name}_{experiment['name']}"
+            ),
             reset_num_timesteps=True,
         )
 
     except KeyboardInterrupt:
         global STOP_REQUESTED
+
         STOP_REQUESTED = True
+
         print("[INFO] Treinamento interrompido pelo teclado.")
 
     except (ConnectionError, ConnectionResetError) as error:
         STOP_REQUESTED = True
-        print(f"[ERRO] Conexão com Godot interrompida: {error}")
+
+        print(
+            f"[ERRO] Conexão com Godot interrompida: {error}"
+        )
 
     finally:
-        save_experiment_model(model, experiment)
+        try:
+            save_experiment_model(
+                model,
+                experiment
+            )
+        except Exception as error:
+            print(
+                f"[ERRO] Não foi possível salvar o modelo: {error}"
+            )
 
     return model
 
@@ -817,19 +965,30 @@ def train_experiment(experiment):
 # ============================================================
 
 def run_inference():
+
     if not args.resume_model_path:
         raise ValueError(
             "O modo inference exige --resume_model_path."
         )
 
-    model = PPO.load(args.resume_model_path, env=env)
+    model = PPO.load(
+        args.resume_model_path,
+        env=env
+    )
+
     obs = env.reset()
 
-    print("[INFO] Inferência iniciada. Use Ctrl+C para parar.")
+    print(
+        "[INFO] Inferência iniciada. Use Ctrl+C para parar."
+    )
 
     try:
         while True:
-            action, _ = model.predict(obs, deterministic=True)
+            action, _ = model.predict(
+                obs,
+                deterministic=True
+            )
+
             obs, rewards, dones, infos = env.step(action)
 
     except KeyboardInterrupt:
@@ -841,9 +1000,11 @@ def run_inference():
 # ============================================================
 
 def main():
+
     global STOP_REQUESTED
 
     try:
+
         if args.inference:
             run_inference()
             return
@@ -856,37 +1017,62 @@ def main():
 
         if args.max_episodes_per_experiment is not None:
             if args.max_episodes_per_experiment <= 0:
-                raise ValueError("O limite de episódios deve ser positivo.")
+                raise ValueError(
+                    "O limite de episódios deve ser positivo."
+                )
 
         if args.max_epochs_per_experiment is not None:
             if args.max_epochs_per_experiment <= 0:
-                raise ValueError("O limite de épocas deve ser positivo.")
+                raise ValueError(
+                    "O limite de épocas deve ser positivo."
+                )
 
-        if min(args.n_steps, args.n_epochs, args.batch_size) <= 0:
-            raise ValueError("n_steps, n_epochs e batch_size devem ser positivos.")
+        if min(
+            args.n_steps,
+            args.n_epochs,
+            args.batch_size
+        ) <= 0:
+            raise ValueError(
+                "n_steps, n_epochs e batch_size devem ser positivos."
+            )
 
-        if (args.n_steps * env.num_envs) % args.batch_size != 0:
+        if (
+            args.n_steps * env.num_envs
+        ) % args.batch_size != 0:
             raise ValueError(
                 "n_steps * n_parallel deve ser divisível por batch_size."
             )
 
         if args.save_checkpoint_frequency is not None:
             if args.save_checkpoint_frequency <= 0:
-                raise ValueError("A frequência de checkpoint deve ser positiva.")
+                raise ValueError(
+                    "A frequência de checkpoint deve ser positiva."
+                )
 
         # Cria os dois arquivos independentes.
-        create_csv(args.csv_path, TRAINING_COLUMNS)
-        create_csv(args.episode_csv_path, EPISODE_COLUMNS)
+        create_csv(
+            args.csv_path,
+            TRAINING_COLUMNS
+        )
+
+        create_csv(
+            args.episode_csv_path,
+            EPISODE_COLUMNS
+        )
 
         for experiment in EXPERIMENTS:
+
             if STOP_REQUESTED:
                 break
 
             model = train_experiment(experiment)
+
             del model
 
             if STOP_REQUESTED:
-                print("[INFO] Experimentos restantes cancelados.")
+                print(
+                    "[INFO] Experimentos restantes cancelados."
+                )
                 break
 
         print("\n" + "=" * 60)
@@ -896,12 +1082,16 @@ def main():
         print("=" * 60)
 
     finally:
+
         print("[INFO] Fechando ambiente.")
 
         try:
             env.close()
+
         except Exception as error:
-            print(f"[WARN] Erro ao fechar ambiente: {error}")
+            print(
+                f"[WARN] Erro ao fechar ambiente: {error}"
+            )
 
 
 if __name__ == "__main__":
