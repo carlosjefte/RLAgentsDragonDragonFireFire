@@ -1,40 +1,90 @@
 
 import os
+import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-# ==========================================
+# ============================================================
 # CONFIGURAÇÕES
-# ==========================================
+# ============================================================
 
-METRICS_FILE = "training_metrics.csv"
-LOSS_FILE = "loss_metrics.csv"
+EPISODE_FILE = "logs/sb3/episode_metrics.csv"
+TRAINING_FILE = "logs/sb3/comparison_metrics.csv"
 
-OUTPUT_DIR = "training_plots"
-
+OUTPUT_DIR = "logs/sb3/training_plots"
 ROLLING_WINDOW = 50
+
+EXPERIMENT_NAMES = {
+    1: "Padrão SB3",
+    2: "3 camadas (256-128-64)",
+    3: "4 camadas (512-256-128-64)",
+}
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# ==========================================
-# CARREGAR DADOS
-# ==========================================
 
-if not os.path.exists(METRICS_FILE):
-    raise FileNotFoundError(
-        f"Arquivo não encontrado: {METRICS_FILE}"
+# ============================================================
+# CARREGAMENTO E PREPARAÇÃO
+# ============================================================
+
+def load_csv(path, required_columns, name):
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{name} não encontrado: {path}")
+
+    data = pd.read_csv(path)
+
+    if data.empty:
+        raise ValueError(f"{name} está vazio: {path}")
+
+    missing = [
+        col for col in required_columns
+        if col not in data.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Colunas ausentes em {name}: {missing}"
+        )
+
+    return data
+
+
+def convert_numeric(data, columns):
+    for column in columns:
+        if column in data.columns:
+            data[column] = pd.to_numeric(
+                data[column],
+                errors="coerce"
+            )
+
+    return data
+
+
+def experiment_label(index):
+    return EXPERIMENT_NAMES.get(
+        int(index),
+        f"Experimento {index}"
     )
 
-df = pd.read_csv(METRICS_FILE)
 
-if df.empty:
-    raise ValueError("O arquivo CSV não possui dados.")
+# ============================================================
+# CARREGAR CSV DE EPISÓDIOS
+# ============================================================
 
-# Remove linhas sem identificação de episódio.
-df = df.dropna(subset=["episode"])
+EPISODE_REQUIRED = [
+    "experiment_index",
+    "episode",
+    "reward_total",
+]
 
-# Converte as colunas numéricas explicitamente.
-numeric_columns = [
+df = load_csv(
+    EPISODE_FILE,
+    EPISODE_REQUIRED,
+    "CSV de episódios"
+)
+
+episode_numeric = [
+    "experiment_index",
     "episode",
     "global_step",
     "steps",
@@ -52,128 +102,124 @@ numeric_columns = [
     "stuck_seconds",
     "consecutive_levels",
     "best_consecutive_levels",
-    "movement_distance"
+    "movement_distance",
 ]
 
-for column in numeric_columns:
-    if column in df.columns:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce"
-        )
+df = convert_numeric(df, episode_numeric)
 
-# Verifica se a recompensa foi interpretada corretamente.
-if df["reward_total"].isna().any():
-    print("Atenção: existem valores inválidos em reward_total:")
-    print(df.loc[df["reward_total"].isna()].head())
+df = df.dropna(
+    subset=["experiment_index", "episode", "reward_total"]
+)
 
+df["experiment_index"] = df["experiment_index"].astype(int)
+
+df = df[
+    df["experiment_index"].isin(EXPERIMENT_NAMES)
+].copy()
+
+df = df.sort_values(
+    ["experiment_index", "global_step", "episode"],
+    na_position="last"
+).reset_index(drop=True)
+
+if df.empty:
     raise ValueError(
-        "A coluna reward_total contém valores não numéricos. "
-        "Verifique o cabeçalho e a quantidade de campos do CSV."
+        "Nenhum episódio válido dos experimentos 1, 2 ou 3."
     )
 
-# Mantém os registros na ordem em que foram gravados.
-df = df.reset_index(drop=True)
+df["episode_order"] = (
+    df.groupby("experiment_index").cumcount() + 1
+)
 
-# Validação das colunas.
-required_columns = [
-    "episode",
-    "global_step",
-    "steps",
-    "duration",
-    "reward_total",
-    "end_reason",
-    "start_stage",
-    "end_stage",
-    "levels_passed",
-    "score_gained",
-    "shots",
-    "deaths",
-    "enemy_hits",
-    "enemy_kills",
-    "items_collected",
-    "stuck_seconds",
-    "consecutive_levels",
-    "best_consecutive_levels"
+print(
+    f"[OK] Episódios carregados: {len(df)}"
+)
+
+
+# ============================================================
+# CARREGAR CSV DE TREINAMENTO PPO
+# ============================================================
+
+TRAINING_REQUIRED = [
+    "experiment_index",
+    "timesteps",
+    "total_updates",
 ]
 
-missing_columns = [
-    col for col in required_columns
-    if col not in df.columns
-]
+training_df = None
 
-if missing_columns:
-    raise ValueError(
-        f"Colunas ausentes no CSV: {missing_columns}"
-    )
+if os.path.exists(TRAINING_FILE):
 
-# ==========================================
-# RESUMO DO TREINAMENTO
-# ==========================================
+    training_df = pd.read_csv(TRAINING_FILE)
 
-print("\nRESUMO DO TREINAMENTO")
-print("=====================")
+    if training_df.empty:
+        print("[AVISO] CSV de treinamento está vazio.")
+        training_df = None
 
-print(f"Episódios registrados: {len(df)}")
-print(f"Total de steps: {df['steps'].sum()}")
-print(f"Global step final: {df['global_step'].max()}")
+    else:
+        missing = [
+            col for col in TRAINING_REQUIRED
+            if col not in training_df.columns
+        ]
 
-print(
-    f"Maior recompensa por episódio: "
-    f"{df['reward_total'].max():.3f}"
-)
+        if missing:
+            print(
+                f"[AVISO] Colunas ausentes no CSV PPO: {missing}"
+            )
+            training_df = None
 
-print(
-    f"Recompensa média por episódio: "
-    f"{df['reward_total'].mean():.3f}"
-)
+        else:
+            training_numeric = [
+                "experiment_index",
+                "training_epoch",
+                "timesteps",
+                "total_updates",
+                "ep_rew_mean",
+                "ep_len_mean",
+                "approx_kl",
+                "entropy_loss",
+                "policy_gradient_loss",
+                "value_loss",
+                "explained_variance",
+                "clip_fraction",
+                "loss",
+            ]
 
-print(
-    f"Maior sequência de níveis: "
-    f"{df['best_consecutive_levels'].max()}"
-)
+            training_df = convert_numeric(
+                training_df,
+                training_numeric
+            )
 
-print(
-    f"Total de níveis concluídos: "
-    f"{df['levels_passed'].sum()}"
-)
+            training_df = training_df.dropna(
+                subset=["experiment_index", "timesteps"]
+            )
 
-print(
-    f"Total de inimigos atingidos: "
-    f"{df['enemy_hits'].sum()}"
-)
+            training_df["experiment_index"] = (
+                training_df["experiment_index"].astype(int)
+            )
 
-print(
-    f"Total de inimigos eliminados: "
-    f"{df['enemy_kills'].sum()}"
-)
+            training_df = training_df[
+                training_df["experiment_index"].isin(
+                    EXPERIMENT_NAMES
+                )
+            ].copy()
 
-print(
-    f"Total de itens coletados: "
-    f"{df['items_collected'].sum()}"
-)
+            training_df = training_df.sort_values(
+                ["experiment_index", "timesteps"]
+            )
 
-if "movement_distance" in df.columns:
-    print(
-        f"Distância total percorrida: "
-        f"{df['movement_distance'].sum():.2f}"
-    )
+            if training_df.empty:
+                training_df = None
+
 else:
-    print("Distância total percorrida: não disponível")
+    print(
+        f"[AVISO] CSV PPO não encontrado: {TRAINING_FILE}"
+    )
 
-print(
-    f"Tempo total preso: "
-    f"{df['stuck_seconds'].sum():.2f} segundos"
-)
 
-print("\nMOTIVOS DE FINALIZAÇÃO")
-print(df["end_reason"].value_counts().to_string())
-
-# ==========================================
-# FUNÇÕES AUXILIARES
-# ==========================================
-
-episodes = range(1, len(df) + 1)
+# ============================================================
+# FUNÇÕES DE GRÁFICOS
+# ============================================================
 
 def save_plot(title, xlabel, ylabel, filename):
     plt.title(title)
@@ -183,341 +229,428 @@ def save_plot(title, xlabel, ylabel, filename):
     plt.legend()
     plt.tight_layout()
 
+    path = os.path.join(OUTPUT_DIR, filename)
+
     plt.savefig(
-        os.path.join(OUTPUT_DIR, filename),
-        dpi=150
+        path,
+        dpi=150,
+        bbox_inches="tight"
     )
 
     plt.close()
+    print(f"[PLOT] {path}")
 
 
-def plot_metric(
+def plot_comparison(
+    data,
     column,
     title,
     ylabel,
     filename,
-    rolling=False
+    rolling=True,
+    x_column="episode_order",
+    xlabel="Episódio",
 ):
-    plt.figure(figsize=(12, 5))
+    if column not in data.columns:
+        print(f"[IGNORADO] Coluna ausente: {column}")
+        return
 
-    plt.plot(
-        episodes,
-        df[column],
-        alpha=0.35,
-        label=column
+    valid = data.dropna(
+        subset=[column, x_column, "experiment_index"]
     )
 
-    if rolling:
-        plt.plot(
-            episodes,
-            df[column].rolling(
+    if valid.empty:
+        print(f"[IGNORADO] Sem dados para: {column}")
+        return
+
+    plt.figure(figsize=(13, 6))
+
+    for index, group in valid.groupby("experiment_index"):
+        group = group.sort_values(x_column)
+
+        label = experiment_label(index)
+
+        if rolling:
+            plt.plot(
+                group[x_column],
+                group[column],
+                alpha=0.18,
+                linewidth=1,
+                label=f"{label} - original"
+            )
+
+            mean = group[column].rolling(
                 ROLLING_WINDOW,
                 min_periods=1
-            ).mean(),
-            linewidth=2,
-            label=f"Média móvel ({ROLLING_WINDOW} episódios)"
+            ).mean()
+
+            plt.plot(
+                group[x_column],
+                mean,
+                linewidth=2.5,
+                label=f"{label} - média móvel"
+            )
+        else:
+            plt.plot(
+                group[x_column],
+                group[column],
+                linewidth=2,
+                label=label
+            )
+
+    save_plot(title, xlabel, ylabel, filename)
+
+
+# ============================================================
+# RESUMO DOS EPISÓDIOS
+# ============================================================
+
+print("\nRESUMO COMPARATIVO")
+print("=" * 70)
+
+summary_rows = []
+
+for index, group in df.groupby("experiment_index"):
+
+    def total(column):
+        return group[column].sum() if column in group else np.nan
+
+    def average(column):
+        return group[column].mean() if column in group else np.nan
+
+    row = {
+        "experiment_index": index,
+        "experiment_name": experiment_label(index),
+        "episodes": len(group),
+        "total_steps": total("steps"),
+        "final_global_step": group["global_step"].max()
+        if "global_step" in group else np.nan,
+        "mean_reward": average("reward_total"),
+        "max_reward": group["reward_total"].max(),
+        "mean_duration": average("duration"),
+        "mean_score": average("score_gained"),
+        "total_levels_passed": total("levels_passed"),
+        "total_enemy_hits": total("enemy_hits"),
+        "total_enemy_kills": total("enemy_kills"),
+        "total_items": total("items_collected"),
+        "total_deaths": total("deaths"),
+        "total_shots": total("shots"),
+        "total_stuck_seconds": total("stuck_seconds"),
+        "total_movement_distance": total("movement_distance"),
+    }
+
+    summary_rows.append(row)
+
+    print(f"\n{experiment_label(index)}")
+    print("-" * 45)
+
+    print(f"Episódios: {row['episodes']}")
+    print(f"Steps: {row['total_steps']}")
+    print(f"Recompensa média: {row['mean_reward']:.3f}")
+    print(f"Maior recompensa: {row['max_reward']:.3f}")
+    print(f"Duração média: {row['mean_duration']:.2f}s")
+    print(f"Níveis concluídos: {row['total_levels_passed']}")
+    print(f"Inimigos eliminados: {row['total_enemy_kills']}")
+    print(f"Mortes: {row['total_deaths']}")
+
+summary_df = pd.DataFrame(summary_rows)
+
+summary_path = os.path.join(
+    OUTPUT_DIR,
+    "experiment_summary.csv"
+)
+
+summary_df.to_csv(
+    summary_path,
+    index=False,
+    encoding="utf-8-sig"
+)
+
+print(f"\n[CSV] Resumo: {summary_path}")
+
+
+# ============================================================
+# GRÁFICOS DOS EPISÓDIOS
+# ============================================================
+
+episode_plots = [
+    ("reward_total", "Recompensa por episódio",
+     "Recompensa", "01_reward.png"),
+
+    ("duration", "Duração dos episódios",
+     "Tempo (segundos)", "02_duration.png"),
+
+    ("steps", "Steps por episódio",
+     "Steps", "03_steps.png"),
+
+    ("score_gained", "Pontuação por episódio",
+     "Pontuação", "04_score.png"),
+
+    ("levels_passed", "Níveis concluídos",
+     "Níveis", "05_levels_passed.png"),
+
+    ("consecutive_levels", "Níveis consecutivos",
+     "Níveis", "06_consecutive_levels.png"),
+
+    ("deaths", "Mortes por episódio",
+     "Mortes", "07_deaths.png"),
+
+    ("shots", "Disparos por episódio",
+     "Disparos", "08_shots.png"),
+
+    ("enemy_hits", "Inimigos atingidos",
+     "Inimigos", "09_enemy_hits.png"),
+
+    ("enemy_kills", "Inimigos eliminados",
+     "Inimigos", "10_enemy_kills.png"),
+
+    ("items_collected", "Itens coletados",
+     "Itens", "11_items.png"),
+
+    ("stuck_seconds", "Tempo preso",
+     "Tempo (segundos)", "12_stuck.png"),
+
+    ("movement_distance", "Distância percorrida",
+     "Distância (pixels)", "13_movement_distance.png"),
+]
+
+for column, title, ylabel, filename in episode_plots:
+    plot_comparison(
+        df,
+        column,
+        title,
+        ylabel,
+        filename,
+        rolling=True
+    )
+
+
+# ============================================================
+# EFICIÊNCIA DOS DISPAROS
+# ============================================================
+
+if {"shots", "enemy_hits", "enemy_kills"}.issubset(df.columns):
+
+    df["hit_rate"] = np.where(
+        df["shots"] > 0,
+        df["enemy_hits"] / df["shots"] * 100,
+        np.nan
+    )
+
+    df["kill_rate"] = np.where(
+        df["shots"] > 0,
+        df["enemy_kills"] / df["shots"] * 100,
+        np.nan
+    )
+
+    plt.figure(figsize=(13, 6))
+
+    for index, group in df.groupby("experiment_index"):
+        group = group.sort_values("episode_order")
+
+        label = experiment_label(index)
+
+        for column, suffix, style in [
+            ("hit_rate", "acertos", "-"),
+            ("kill_rate", "eliminações", "--"),
+        ]:
+            plt.plot(
+                group["episode_order"],
+                group[column].rolling(
+                    ROLLING_WINDOW,
+                    min_periods=1
+                ).mean(),
+                linestyle=style,
+                linewidth=2,
+                label=f"{label} - {suffix}"
+            )
+
+    save_plot(
+        "Eficiência dos disparos",
+        "Episódio",
+        "Percentual (%)",
+        "14_shooting_efficiency.png"
+    )
+
+
+# ============================================================
+# MOTIVOS DE FINALIZAÇÃO
+# ============================================================
+
+if "end_reason" in df.columns:
+
+    reasons = df.dropna(subset=["end_reason"])
+
+    if not reasons.empty:
+        counts = (
+            reasons.groupby(["experiment_index", "end_reason"])
+            .size()
+            .unstack(fill_value=0)
         )
+
+        counts.index = [
+            experiment_label(index)
+            for index in counts.index
+        ]
+
+        counts.plot(
+            kind="bar",
+            figsize=(12, 6),
+            width=0.8
+        )
+
+        plt.title("Motivos de finalização")
+        plt.xlabel("Experimento")
+        plt.ylabel("Episódios")
+        plt.xticks(rotation=0)
+        plt.grid(axis="y", alpha=0.3)
+        plt.legend(title="Motivo")
+        plt.tight_layout()
+
+        path = os.path.join(
+            OUTPUT_DIR,
+            "15_end_reasons.png"
+        )
+
+        plt.savefig(path, dpi=150)
+        plt.close()
+        print(f"[PLOT] {path}")
+
+
+# ============================================================
+# COMPARAÇÃO DE MÉDIAS
+# ============================================================
+
+mean_plots = [
+    ("mean_reward", "Recompensa média", "16_mean_reward.png"),
+    ("mean_duration", "Duração média", "17_mean_duration.png"),
+    ("mean_score", "Pontuação média", "18_mean_score.png"),
+]
+
+for column, title, filename in mean_plots:
+    if column not in summary_df.columns:
+        continue
+
+    values = summary_df.dropna(subset=[column])
+
+    if values.empty:
+        continue
+
+    plt.figure(figsize=(10, 5))
+
+    plt.bar(
+        values["experiment_name"],
+        values[column]
+    )
 
     save_plot(
         title,
-        "Episódio",
-        ylabel,
+        "Experimento",
+        title,
         filename
     )
 
 
-# ==========================================
-# 1. RECOMPENSA TOTAL POR EPISÓDIO
-# ==========================================
+# ============================================================
+# MÉTRICAS DO PPO - CSV DE TREINAMENTO
+# ============================================================
 
-plot_metric(
-    "reward_total",
-    "Evolução da recompensa por episódio",
-    "Recompensa",
-    "reward.png",
-    rolling=True
-)
+if training_df is not None:
 
-# ==========================================
-# 2. DURAÇÃO DOS EPISÓDIOS
-# ==========================================
+    ppo_plots = [
+        ("ep_rew_mean", "Recompensa média PPO",
+         "19_ppo_reward.png"),
 
-plot_metric(
-    "duration",
-    "Duração dos episódios",
-    "Tempo (segundos)",
-    "duration.png",
-    rolling=True
-)
+        ("ep_len_mean", "Comprimento médio PPO",
+         "20_ppo_episode_length.png"),
 
-# ==========================================
-# 3. QUANTIDADE DE STEPS
-# ==========================================
+        ("approx_kl", "Approximate KL",
+         "21_approx_kl.png"),
 
-plot_metric(
-    "steps",
-    "Quantidade de steps por episódio",
-    "Steps",
-    "steps.png",
-    rolling=True
-)
+        ("entropy_loss", "Entropy loss",
+         "22_entropy_loss.png"),
 
-# ==========================================
-# 4. PONTUAÇÃO
-# ==========================================
+        ("policy_gradient_loss", "Policy gradient loss",
+         "23_policy_loss.png"),
 
-plot_metric(
-    "score_gained",
-    "Pontuação obtida por episódio",
-    "Pontuação",
-    "score.png",
-    rolling=True
-)
+        ("value_loss", "Value loss",
+         "24_value_loss.png"),
 
-# ==========================================
-# 5. NÍVEIS CONCLUÍDOS
-# ==========================================
+        ("explained_variance", "Explained variance",
+         "25_explained_variance.png"),
 
-plt.figure(figsize=(12, 5))
+        ("clip_fraction", "Clip fraction",
+         "26_clip_fraction.png"),
 
-plt.plot(
-    episodes,
-    df["levels_passed"],
-    alpha=0.4,
-    label="Níveis concluídos"
-)
+        ("loss", "Loss total",
+         "27_total_loss.png"),
+    ]
 
-plt.plot(
-    episodes,
-    df["consecutive_levels"],
-    alpha=0.6,
-    label="Sequência de níveis"
-)
-
-plt.plot(
-    episodes,
-    df["best_consecutive_levels"],
-    linewidth=2,
-    label="Melhor sequência histórica"
-)
-
-save_plot(
-    "Progressão nos níveis",
-    "Episódio",
-    "Quantidade de níveis",
-    "levels.png"
-)
-
-# ==========================================
-# 6. MORTES
-# ==========================================
-
-plot_metric(
-    "deaths",
-    "Mortes por episódio",
-    "Mortes",
-    "deaths.png",
-    rolling=True
-)
-
-# ==========================================
-# 7. DISPAROS
-# ==========================================
-
-plot_metric(
-    "shots",
-    "Disparos por episódio",
-    "Quantidade de disparos",
-    "shots.png",
-    rolling=True
-)
-
-# ==========================================
-# 8. INIMIGOS ATINGIDOS E ELIMINADOS
-# ==========================================
-
-plt.figure(figsize=(12, 5))
-
-plt.plot(
-    episodes,
-    df["enemy_hits"],
-    alpha=0.5,
-    label="Inimigos atingidos"
-)
-
-plt.plot(
-    episodes,
-    df["enemy_kills"],
-    alpha=0.7,
-    label="Inimigos eliminados"
-)
-
-save_plot(
-    "Desempenho contra inimigos",
-    "Episódio",
-    "Quantidade",
-    "enemies.png"
-)
-
-# ==========================================
-# 9. ITENS COLETADOS
-# ==========================================
-
-plot_metric(
-    "items_collected",
-    "Itens coletados por episódio",
-    "Itens",
-    "items.png",
-    rolling=True
-)
-
-# ==========================================
-# 10. TEMPO PRESO
-# ==========================================
-
-plot_metric(
-    "stuck_seconds",
-    "Tempo em que o agente ficou preso",
-    "Tempo (segundos)",
-    "stuck.png",
-    rolling=True
-)
-
-# ==========================================
-# 11. DISTÂNCIA PERCORRIDA
-# ==========================================
-
-
-if "movement_distance" in df.columns:
-
-    plot_metric(
-        "movement_distance",
-        "Distância percorrida por episódio",
-        "Distância (pixels)",
-        "movement_distance.png",
-        rolling=True
-    )
-
-else:
-    print(
-        "Coluna movement_distance não encontrada. "
-        "Gráfico de distância não gerado."
-    )
-
-# ==========================================
-# 12. EFICIÊNCIA DOS DISPAROS
-# ==========================================
-
-plt.figure(figsize=(12, 5))
-
-hit_rate = (
-    df["enemy_hits"] / df["shots"].replace(0, float("nan"))
-) * 100
-
-kill_rate = (
-    df["enemy_kills"] / df["shots"].replace(0, float("nan"))
-) * 100
-
-plt.plot(
-    episodes,
-    hit_rate,
-    alpha=0.4,
-    label="Taxa de acerto (%)"
-)
-
-plt.plot(
-    episodes,
-    kill_rate,
-    alpha=0.6,
-    label="Eliminações por disparo (%)"
-)
-
-save_plot(
-    "Eficiência dos disparos",
-    "Episódio",
-    "Percentual (%)",
-    "shooting_efficiency.png"
-)
-
-# ==========================================
-# 13. MOTIVO DE FINALIZAÇÃO
-# ==========================================
-
-plt.figure(figsize=(9, 5))
-
-end_reasons = df["end_reason"].value_counts()
-
-plt.bar(
-    end_reasons.index.astype(str),
-    end_reasons.values,
-    label="Episódios"
-)
-
-save_plot(
-    "Motivos de finalização dos episódios",
-    "Motivo",
-    "Quantidade",
-    "end_reasons.png"
-)
-
-# ==========================================
-# 14. LOSS DO TREINAMENTO PPO
-# ==========================================
-
-if os.path.exists(LOSS_FILE):
-
-    loss_df = pd.read_csv(LOSS_FILE)
-
-    if "timestep" in loss_df.columns:
-
-        loss_df = loss_df.sort_values("timestep")
-
-        loss_columns = [
-            col for col in [
-                "policy_loss",
-                "value_loss",
-                "entropy_loss",
-                "total_loss"
-            ]
-            if col in loss_df.columns
-        ]
-
-        if loss_columns:
-
-            plt.figure(figsize=(12, 5))
-
-            for column in loss_columns:
-                plt.plot(
-                    loss_df["timestep"],
-                    loss_df[column],
-                    label=column
-                )
-
-            save_plot(
-                "Evolução das perdas do treinamento",
-                "Timesteps",
-                "Loss",
-                "loss.png"
-            )
-
-        else:
-            print("Nenhuma coluna de loss reconhecida.")
-
-    else:
-        print(
-            "O arquivo de loss não possui a coluna timestep."
+    for column, title, filename in ppo_plots:
+        plot_comparison(
+            training_df,
+            column,
+            f"PPO: {title}",
+            title,
+            filename,
+            rolling=True,
+            x_column="timesteps",
+            xlabel="Timesteps de treinamento",
         )
 
 else:
     print(
-        "Arquivo loss_metrics.csv não encontrado. "
-        "Gráfico de loss não gerado."
+        "[AVISO] Gráficos PPO ignorados: "
+        "não há dados válidos no CSV de treinamento."
     )
 
-# ==========================================
-# FINALIZAÇÃO
-# ==========================================
 
-print("\nGRÁFICOS GERADOS COM SUCESSO!")
-print("Episódios analisados:", len(df))
-print("Pasta:", OUTPUT_DIR)
+# ============================================================
+# RESUMO DO TREINAMENTO PPO
+# ============================================================
+
+if training_df is not None:
+
+    print("\nRESUMO DO TREINAMENTO PPO")
+    print("=" * 70)
+
+    for index, group in training_df.groupby("experiment_index"):
+        print(f"\n{experiment_label(index)}")
+        print(f"Atualizações: {group['total_updates'].max()}")
+        print(f"Timesteps: {group['timesteps'].max()}")
+
+        for column in [
+            "approx_kl",
+            "entropy_loss",
+            "policy_gradient_loss",
+            "value_loss",
+            "explained_variance",
+            "clip_fraction",
+        ]:
+            if column in group.columns:
+                value = group[column].dropna()
+
+                if not value.empty:
+                    print(f"{column}: {value.iloc[-1]:.5f}")
+
+
+# ============================================================
+# FINALIZAÇÃO
+# ============================================================
+
+print("\n" + "=" * 65)
+print("ANÁLISE FINALIZADA")
+print("=" * 65)
+
+print(f"Experimentos: {df['experiment_index'].nunique()}")
+print(f"Episódios analisados: {len(df)}")
+print(f"Gráficos e resumo: {OUTPUT_DIR}")
+
+if training_df is not None:
+    print(
+        f"Registros de treinamento PPO: {len(training_df)}"
+    )
+
+print("\nArquivos gerados:")
+for filename in sorted(os.listdir(OUTPUT_DIR)):
+    print(f"  {filename}")

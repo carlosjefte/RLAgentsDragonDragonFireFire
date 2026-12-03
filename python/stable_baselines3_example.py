@@ -1,35 +1,523 @@
+
 import argparse
+import csv
 import json
+import math
 import os
 import pathlib
-from typing import Callable, Optional
+import sys
 
+import numpy as np
+from gymnasium import spaces
 from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
+from stable_baselines3.common.callbacks import (
+    BaseCallback,
+    CallbackList,
+    CheckpointCallback,
+)
 from stable_baselines3.common.vec_env.vec_monitor import VecMonitor
 
 from godot_rl.core.utils import can_import
 from godot_rl.wrappers.onnx.stable_baselines_export import export_model_as_onnx
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
 
-if can_import("ray"):
-    print("WARNING, stable baselines and ray[rllib] are not compatible")
 
+if can_import("ray"):
+    print("WARNING: stable-baselines3 and ray[rllib] are not compatible")
+
+
+# ============================================================
+# ARGUMENTOS
+# ============================================================
+
+parser = argparse.ArgumentParser(allow_abbrev=False)
+
+parser.add_argument("--env_path", default=None)
+parser.add_argument("--experiment_dir", default="logs/sb3")
+parser.add_argument("--experiment_name", default="dragon_experiment")
+
+parser.add_argument("--seed", default=0, type=int)
+parser.add_argument("--resume_model_path", default=None)
+parser.add_argument("--save_model_path", default=None)
+
+parser.add_argument("--save_checkpoint_frequency", default=None, type=int)
+parser.add_argument("--onnx_export_path", default=None)
+
+parser.add_argument("--inference", action="store_true")
+parser.add_argument("--viz", action="store_true")
+
+parser.add_argument("--speedup", default=1, type=int)
+parser.add_argument("--n_parallel", default=1, type=int)
+
+parser.add_argument("--max_episodes_per_experiment", default=None, type=int)
+parser.add_argument("--max_epochs_per_experiment", default=None, type=int)
+
+parser.add_argument("--n_steps", default=1024, type=int)
+parser.add_argument("--n_epochs", default=10, type=int)
+parser.add_argument("--batch_size", default=256, type=int)
+
+parser.add_argument(
+    "--stop_signal_path",
+    default="logs/stop_training.flag"
+)
+
+parser.add_argument(
+    "--csv_path",
+    default="logs/sb3/comparison_metrics.csv",
+    help="CSV das métricas de treinamento do PPO."
+)
+
+parser.add_argument(
+    "--episode_csv_path",
+    default="logs/sb3/episode_metrics.csv",
+    help="CSV das métricas individuais dos episódios."
+)
+
+parser.add_argument("--target_level", default=None, type=int)
+parser.add_argument("--export_level_interval", default=None, type=int)
+
+args, extras = parser.parse_known_args()
+
+STOP_REQUESTED = False
+
+
+# ============================================================
+# EXPERIMENTOS
+# ============================================================
+
+EXPERIMENTS = [
+    {
+        "index": 1,
+        "name": "default",
+        "description": "Rede padrão SB3",
+        "policy_kwargs": None,
+    },
+    {
+        "index": 2,
+        "name": "three_layers",
+        "description": "256-128-64",
+        "policy_kwargs": {
+            "net_arch": {
+                "pi": [256, 128, 64],
+                "vf": [256, 128, 64],
+            }
+        },
+    },
+    {
+        "index": 3,
+        "name": "four_layers",
+        "description": "512-256-128-64",
+        "policy_kwargs": {
+            "net_arch": {
+                "pi": [512, 256, 128, 64],
+                "vf": [512, 256, 128, 64],
+            }
+        },
+    },
+]
+
+
+# ============================================================
+# COLUNAS DOS CSVs
+# ============================================================
+
+TRAINING_COLUMNS = [
+    "experiment_index",
+    "experiment_name",
+    "architecture",
+    "training_epoch",
+    "timesteps",
+    "total_updates",
+    "ep_rew_mean",
+    "ep_len_mean",
+    "approx_kl",
+    "entropy_loss",
+    "policy_gradient_loss",
+    "value_loss",
+    "explained_variance",
+    "clip_fraction",
+    "loss",
+]
+
+TRAINING_METRICS = [
+    "ep_rew_mean",
+    "ep_len_mean",
+    "approx_kl",
+    "entropy_loss",
+    "policy_gradient_loss",
+    "value_loss",
+    "explained_variance",
+    "clip_fraction",
+    "loss",
+]
+
+EPISODE_COLUMNS = [
+    "experiment_index",
+    "experiment_name",
+    "episode",
+    "global_step",
+    "steps",
+    "duration",
+    "reward_total",
+    "end_reason",
+    "start_stage",
+    "end_stage",
+    "levels_passed",
+    "score_gained",
+    "shots",
+    "deaths",
+    "enemy_hits",
+    "enemy_kills",
+    "items_collected",
+    "stuck_seconds",
+    "consecutive_levels",
+    "best_consecutive_levels",
+    "movement_distance",
+]
+
+
+# ============================================================
+# FUNÇÕES CSV
+# ============================================================
+
+def create_csv(path, columns):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, "w", newline="", encoding="utf-8-sig") as file:
+        csv.DictWriter(file, fieldnames=columns).writeheader()
+
+    print(f"[CSV] Criado: {path}")
+
+
+def save_training_row(path, row):
+    clean = dict(row)
+    has_metrics = False
+
+    for column in TRAINING_METRICS:
+        try:
+            value = float(clean.get(column, ""))
+            if math.isfinite(value):
+                clean[column] = value
+                has_metrics = True
+            else:
+                clean[column] = ""
+        except (TypeError, ValueError):
+            clean[column] = ""
+
+    if not has_metrics:
+        return
+
+    with open(path, "a", newline="", encoding="utf-8-sig") as file:
+        csv.DictWriter(
+            file,
+            fieldnames=TRAINING_COLUMNS
+        ).writerow(clean)
+
+
+def save_episode_row(row):
+    clean = dict(row)
+
+    # Remove valores numéricos inválidos sem descartar textos.
+    for column in EPISODE_COLUMNS:
+        value = clean.get(column)
+
+        if isinstance(value, (int, float)):
+            if not math.isfinite(value):
+                clean[column] = ""
+
+    data_columns = [
+        column for column in EPISODE_COLUMNS
+        if column not in ("experiment_index", "experiment_name", "episode")
+    ]
+
+    if not any(clean.get(column) not in (None, "") for column in data_columns):
+        return
+
+    with open(
+        args.episode_csv_path,
+        "a",
+        newline="",
+        encoding="utf-8-sig"
+    ) as file:
+        csv.DictWriter(
+            file,
+            fieldnames=EPISODE_COLUMNS
+        ).writerow(clean)
+
+
+# ============================================================
+# PPO COM CAPTURA DAS MÉTRICAS DE TREINAMENTO
+# ============================================================
+
+class MetricsPPO(PPO):
+    def train(self):
+        super().train()
+
+        callback = getattr(self, "metrics_callback", None)
+
+        if callback is not None:
+            callback.save_after_train()
+
+
+class TrainingMetricsCallback(BaseCallback):
+    """Salva uma linha por atualização do PPO, sem depender dos episódios."""
+
+    def __init__(self, experiment, verbose=0):
+        super().__init__(verbose)
+
+        self.experiment = experiment
+        self.last_saved_update = -1
+
+    def _on_step(self):
+        return True
+
+    def save_after_train(self):
+        updates = int(self.model._n_updates)
+
+        if updates == self.last_saved_update:
+            return
+
+        values = self.model.logger.name_to_value
+
+        logger_keys = {
+            "ep_rew_mean": "rollout/ep_rew_mean",
+            "ep_len_mean": "rollout/ep_len_mean",
+            "approx_kl": "train/approx_kl",
+            "entropy_loss": "train/entropy_loss",
+            "policy_gradient_loss": "train/policy_gradient_loss",
+            "value_loss": "train/value_loss",
+            "explained_variance": "train/explained_variance",
+            "clip_fraction": "train/clip_fraction",
+            "loss": "train/loss",
+        }
+
+        row = {
+            "experiment_index": self.experiment["index"],
+            "experiment_name": self.experiment["name"],
+            "architecture": self.experiment["description"],
+            "training_epoch": updates // self.model.n_epochs,
+            "timesteps": self.model.num_timesteps,
+            "total_updates": updates,
+        }
+
+        for column, key in logger_keys.items():
+            row[column] = values.get(key, "")
+
+        save_training_row(args.csv_path, row)
+        self.last_saved_update = updates
+
+
+# ============================================================
+# MÉTRICAS DOS EPISÓDIOS
+# ============================================================
+
+class EpisodeMetricsCallback(BaseCallback):
+    def __init__(self, csv_path, experiment_index, experiment_name, verbose=0):
+        super().__init__(verbose)
+
+        self.csv_path = csv_path
+        self.experiment_index = experiment_index
+        self.experiment_name = experiment_name
+
+        self.episode_count = 0
+        self.processed_episodes = set()
+
+        self.columns = EPISODE_COLUMNS
+
+    def _init_callback(self):
+        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
+
+        print(
+            f"[CSV] Episódios registrados em: {self.csv_path}"
+        )
+
+    def _on_step(self):
+        dones = self.locals.get("dones")
+
+        if dones is None:
+            return True
+
+        infos = self.locals.get("infos", [])
+
+        for i, done in enumerate(dones):
+            if not done:
+                continue
+
+            if i >= len(infos):
+                continue
+
+            info = infos[i]
+
+            # Algumas versões do VecEnv colocam os dados finais
+            # dentro de final_info.
+            episode_info = info.get("final_info", info)
+
+            if not isinstance(episode_info, dict):
+                continue
+
+            metrics = episode_info.get("episode_metrics")
+
+            if not isinstance(metrics, dict):
+                continue
+
+            # Identificador do episódio enviado pelo Godot.
+            episode_id = metrics.get("episode")
+
+            if episode_id is None:
+                episode_id = (
+                    metrics.get("global_step"),
+                    metrics.get("steps"),
+                    metrics.get("duration"),
+                    metrics.get("reward_total"),
+                )
+
+            # Impede registrar novamente os mesmos dados.
+            unique_id = (i, str(episode_id))
+
+            if unique_id in self.processed_episodes:
+                continue
+
+            self.processed_episodes.add(unique_id)
+            self.episode_count += 1
+
+            row = {
+                "experiment_index": self.experiment_index,
+                "experiment_name": self.experiment_name,
+                "episode": self.episode_count,
+                "global_step": metrics.get("global_step"),
+                "steps": metrics.get("steps"),
+                "duration": metrics.get("duration"),
+                "reward_total": metrics.get("reward_total"),
+                "end_reason": metrics.get("end_reason"),
+                "start_stage": metrics.get("start_stage"),
+                "end_stage": metrics.get("end_stage", metrics.get("stage")),
+                "levels_passed": metrics.get("levels_passed"),
+                "score_gained": metrics.get("score_gained", metrics.get("score")),
+                "shots": metrics.get("shots"),
+                "deaths": metrics.get("deaths"),
+                "enemy_hits": metrics.get("enemy_hits"),
+                "enemy_kills": metrics.get("enemy_kills"),
+                "items_collected": metrics.get("items_collected", metrics.get("items")),
+                "stuck_seconds": metrics.get("stuck_seconds"),
+                "consecutive_levels": metrics.get("consecutive_levels"),
+                "best_consecutive_levels": metrics.get("best_consecutive_levels"),
+                "movement_distance": metrics.get("movement_distance"),
+            }
+
+            file_exists = os.path.isfile(self.csv_path)
+
+            with open(
+                self.csv_path,
+                "a",
+                newline="",
+                encoding="utf-8"
+            ) as file:
+                writer = csv.DictWriter(
+                    file,
+                    fieldnames=self.columns
+                )
+
+                if not file_exists or os.path.getsize(self.csv_path) == 0:
+                    writer.writeheader()
+
+                writer.writerow(row)
+
+            print(
+                f"[EPISÓDIO] {self.experiment_name} | "
+                f"Nº {self.episode_count} | "
+                f"Recompensa: {metrics.get('reward_total')}"
+            )
+
+        return True
+
+
+# ============================================================
+# PARADA PELO GODOT
+# ============================================================
+
+class StopTrainingCallback(BaseCallback):
+    def __init__(self, signal_path, verbose=1):
+        super().__init__(verbose)
+        self.signal_path = os.path.abspath(signal_path)
+
+    def _on_step(self):
+        global STOP_REQUESTED
+
+        if os.path.isfile(self.signal_path):
+            print("[PARADA] Sinal recebido do Godot.")
+            STOP_REQUESTED = True
+
+            try:
+                os.remove(self.signal_path)
+            except OSError as error:
+                print(f"[WARN] Não foi possível remover o sinal: {error}")
+
+            return False
+
+        return True
+
+
+# ============================================================
+# LIMITE DE EPISÓDIOS
+# ============================================================
+
+class EpisodeLimitCallback(BaseCallback):
+    def __init__(self, max_episodes, export_dir, experiment_name, verbose=1):
+        super().__init__(verbose)
+
+        self.max_episodes = max_episodes
+        self.export_dir = export_dir
+        self.experiment_name = experiment_name
+        self.completed_episodes = 0
+        self.exported = False
+
+        os.makedirs(export_dir, exist_ok=True)
+
+    def _on_step(self):
+        dones = self.locals.get("dones", [])
+
+        self.completed_episodes += int(np.sum(dones))
+
+        if self.completed_episodes >= self.max_episodes:
+            print(
+                f"[LIMITE] {self.experiment_name}: "
+                f"{self.completed_episodes} episódios concluídos."
+            )
+
+            if not self.exported:
+                self._export_onnx()
+                self.exported = True
+
+            return False
+
+        return True
+
+    def _export_onnx(self):
+        filename = os.path.join(
+            self.export_dir,
+            f"model_{self.experiment_name}_"
+            f"{self.completed_episodes}_episodes.onnx"
+        )
+
+        print(f"[ONNX] Exportando: {filename}")
+        export_model_as_onnx(self.model, filename)
+
+
+# ============================================================
+# EXPORTAÇÃO POR NÍVEL
+# ============================================================
 
 class LevelExportCallback(BaseCallback):
-    """
-    Callback para monitorar o progresso do DragonDragonFireFire por fases (levels),
-    permitindo exportar checkpoints ONNX em intervalos configurados e parar ao atingir o nível alvo.
-    """
-
     def __init__(
         self,
-        export_dir: str,
-        target_level: Optional[int] = None,
-        export_level_interval: Optional[int] = None,
-        verbose: int = 0,
+        export_dir,
+        target_level=None,
+        export_level_interval=None,
+        verbose=0,
     ):
         super().__init__(verbose)
+
         self.export_dir = export_dir
         self.target_level = target_level
         self.export_level_interval = export_level_interval
@@ -37,242 +525,384 @@ class LevelExportCallback(BaseCallback):
         self.max_level_reached = 0
         self.last_exported_milestone = 0
 
-        os.makedirs(self.export_dir, exist_ok=True)
+        os.makedirs(export_dir, exist_ok=True)
 
-    def _on_step(self) -> bool:
-        infos = self.locals.get("infos", [])
+    def _on_step(self):
+        for info in self.locals.get("infos", []):
+            if not isinstance(info, dict):
+                continue
 
-        for info in infos:
-            current_level = 0
-            
-            if isinstance(info, dict):
-                if "level" in info:
-                    current_level = info["level"]
-                elif "current_level" in info:
-                    current_level = info["current_level"]
-                elif "diagnostic_data" in info and isinstance(info["diagnostic_data"], dict):
-                    current_level = info["diagnostic_data"].get("level", 0)
-            elif isinstance(info, (list, tuple)) and len(info) > 0:
-                for item in info:
-                    if isinstance(item, dict) and "level" in item:
-                        current_level = item["level"]
-                        break
+            level = info.get(
+                "level",
+                info.get("current_level", 0)
+            )
 
-            should_export = False
-            should_stop = False
+            if level == 0 and isinstance(info.get("diagnostic_data"), dict):
+                level = info["diagnostic_data"].get("level", 0)
 
-            if current_level > self.max_level_reached:
-                print(f"[Callback] Novo recorde de fase alcançado: Nível {current_level}")
+            try:
+                level = int(level)
+            except (TypeError, ValueError):
+                continue
 
-                if self.export_level_interval and self.export_level_interval > 0:
-                    current_milestone = (
-                        current_level // self.export_level_interval
-                    ) * self.export_level_interval
+            if level <= 0:
+                continue
 
-                    if (
-                        current_milestone > self.last_exported_milestone
-                        and current_milestone > 0
-                    ):
-                        should_export = True
-                        self.last_exported_milestone = current_milestone
+            self.max_level_reached = max(self.max_level_reached, level)
 
-                self.max_level_reached = current_level
+            if self.export_level_interval:
+                milestone = (
+                    level // self.export_level_interval
+                ) * self.export_level_interval
+
+                if milestone > self.last_exported_milestone and milestone > 0:
+                    self.last_exported_milestone = milestone
+                    self._export(milestone)
 
             if (
-                self.target_level
-                and self.target_level > 0
-                and current_level >= self.target_level
+                self.target_level is not None
+                and level >= self.target_level
             ):
-                if current_level >= self.max_level_reached:
-                    should_export = True
-                should_stop = True
-
-            if should_export:
-                self._export_onnx_and_metrics(current_level)
-
-            if should_stop:
-                print(
-                    f"\n[Callback] Meta de nível {current_level}/{self.target_level} alcançada. Parando treinamento!"
-                )
+                print(f"[NÍVEL] Alvo {self.target_level} alcançado.")
+                self._export(level)
                 return False
 
         return True
 
-    def _export_onnx_and_metrics(self, level_count: int):
-        onnx_filename = os.path.join(
-            self.export_dir, f"model_level_{level_count}.onnx"
+    def _export(self, level):
+        filename = os.path.join(
+            self.export_dir,
+            f"model_level_{level}.onnx"
         )
-        print(
-            f"\n[Callback] Exportando ONNX para {onnx_filename} (Nível {level_count})..."
-        )
-        export_model_as_onnx(self.model, onnx_filename)
+
+        print(f"[ONNX] Exportando: {filename}")
+        export_model_as_onnx(self.model, filename)
 
         metrics = {
-            "best_level_reached": level_count,
+            "best_level_reached": self.max_level_reached,
+            "exported_level": level,
             "timesteps": self.num_timesteps,
-            "n_updates": getattr(self.model, "_n_updates", 0),
+            "n_updates": self.model._n_updates,
         }
 
-        if hasattr(self.model, "logger") and self.model.logger:
-            for k, v in self.model.logger.name_to_value.items():
-                metrics[k] = float(v)
+        for key, value in self.model.logger.name_to_value.items():
+            try:
+                metrics[key] = float(value)
+            except (TypeError, ValueError):
+                pass
 
-        metrics_filename = os.path.join(
-            self.export_dir, f"metrics_level_{level_count}.json"
+        metrics_path = os.path.join(
+            self.export_dir,
+            f"metrics_level_{level}.json"
         )
-        with open(metrics_filename, "w") as f:
-            json.dump(metrics, f, indent=4)
-        print(f"[Callback] Métricas salvas em {metrics_filename}")
+
+        with open(metrics_path, "w", encoding="utf-8") as file:
+            json.dump(metrics, file, indent=4)
+
+        print(f"[JSON] Métricas salvas: {metrics_path}")
 
 
-parser = argparse.ArgumentParser(allow_abbrev=False)
-parser.add_argument("--env_path", default=None, type=str)
-parser.add_argument("--experiment_dir", default="logs/sb3", type=str)
-parser.add_argument("--experiment_name", default="dragon_experiment", type=str)
-parser.add_argument("--seed", type=int, default=0)
-parser.add_argument("--resume_model_path", default=None, type=str)
-parser.add_argument("--save_model_path", default=None, type=str)
-parser.add_argument("--save_checkpoint_frequency", default=None, type=int)
-parser.add_argument("--onnx_export_path", default=None, type=str)
-parser.add_argument("--timesteps", default=1_000_000, type=int)
-parser.add_argument("--inference", action="store_true", default=False)
-parser.add_argument("--linear_lr_schedule", action="store_true", default=False)
-parser.add_argument("--viz", action="store_true", default=False)
-parser.add_argument("--speedup", default=1, type=int)
-parser.add_argument("--n_parallel", default=1, type=int)
-
-# Argumentos específicos para controle por fases no DragonDragonFireFire
-parser.add_argument(
-    "--target_level",
-    default=None,
-    type=int,
-    help="Nível do jogo (fase) alvo para encerrar o treino automaticamente (Opcional).",
-)
-parser.add_argument(
-    "--export_level_interval",
-    default=None,
-    type=int,
-    help="Intervalo de fases concluídas para exportar ONNX e métricas intermediárias (Opcional).",
-)
-
-args, extras = parser.parse_known_args()
-
-
-def handle_onnx_export():
-    if args.onnx_export_path is not None:
-        path_onnx = pathlib.Path(args.onnx_export_path).with_suffix(".onnx")
-        print("Exporting final onnx to: " + os.path.abspath(path_onnx))
-        export_model_as_onnx(model, str(path_onnx))
-
-
-def handle_model_save():
-    if args.save_model_path is not None:
-        zip_save_path = pathlib.Path(args.save_model_path).with_suffix(".zip")
-        print("Saving model to: " + os.path.abspath(zip_save_path))
-        model.save(zip_save_path)
-
-
-def close_env():
-    try:
-        print("closing env")
-        env.close()
-    except Exception as e:
-        print("Exception while closing env: ", e)
-
-
-def cleanup():
-    handle_onnx_export()
-    handle_model_save()
-    close_env()
-
-
-path_checkpoint = os.path.join(
-    args.experiment_dir, args.experiment_name + "_checkpoints"
-)
-abs_path_checkpoint = os.path.abspath(path_checkpoint)
-
-if args.save_checkpoint_frequency is not None and os.path.isdir(path_checkpoint):
-    raise RuntimeError(abs_path_checkpoint + " folder already exists.")
-
-if args.inference and args.resume_model_path is None:
-    raise parser.error("Using --inference requires --resume_model_path to be set.")
+# ============================================================
+# AMBIENTE GODOT
+# ============================================================
 
 env = StableBaselinesGodotEnv(
     env_path=args.env_path,
     show_window=args.viz,
-    seed=args.seed,
     n_parallel=args.n_parallel,
     speedup=args.speedup,
 )
+
+# Compatibilidade com versões do wrapper sem seed().
+env.seed = lambda seed=None: [None] * env.num_envs
+
 env = VecMonitor(env)
 
+POLICY_NAME = (
+    "MultiInputPolicy"
+    if isinstance(env.observation_space, spaces.Dict)
+    else "MlpPolicy"
+)
 
-def linear_schedule(initial_value: float) -> Callable[[float], float]:
-    def func(progress_remaining: float) -> float:
-        return progress_remaining * initial_value
-
-    return func
+print(f"[INFO] Política: {POLICY_NAME}")
+print(f"[INFO] Observações: {env.observation_space}")
 
 
-if args.resume_model_path is None:
-    learning_rate = (
-        0.0003 if not args.linear_lr_schedule else linear_schedule(0.0003)
-    )
-    policy_kwargs = dict(
-        net_arch=dict(
-            pi=[256, 128, 64],
-            vf=[256, 128, 64]
-        )
-    )
-    model: PPO = PPO(
-        "MultiInputPolicy",
-        env,
-        ent_coef=0.0001,
-        verbose=2,
-        n_steps=32,
-        tensorboard_log=args.experiment_dir,
-        learning_rate=learning_rate,
-        policy_kwargs=policy_kwargs,
-    )
-else:
-    path_zip = pathlib.Path(args.resume_model_path)
-    print("Loading model: " + os.path.abspath(path_zip))
-    model = PPO.load(path_zip, env=env, tensorboard_log=args.experiment_dir)
+# ============================================================
+# DIRETÓRIOS
+# ============================================================
 
-if args.inference:
-    obs = env.reset()
-    for i in range(args.timesteps):
-        action, _state = model.predict(obs, deterministic=True)
-        obs, reward, done, info = env.step(action)
-else:
-    callbacks = []
+experiment_dir = pathlib.Path(args.experiment_dir)
+experiment_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.save_checkpoint_frequency:
+stop_signal_path = os.path.abspath(args.stop_signal_path)
+os.makedirs(os.path.dirname(stop_signal_path) or ".", exist_ok=True)
+
+if os.path.isfile(stop_signal_path):
+    os.remove(stop_signal_path)
+
+export_root = pathlib.Path(
+    args.onnx_export_path or experiment_dir / "onnx_exports"
+)
+
+
+# ============================================================
+# CALLBACKS
+# ============================================================
+
+def make_callbacks(experiment):
+    callbacks = [
+        TrainingMetricsCallback(experiment),
+        EpisodeMetricsCallback(
+            csv_path=args.episode_csv_path,
+            experiment_index=experiment["index"],
+            experiment_name=experiment["name"]
+        ),
+        StopTrainingCallback(stop_signal_path),
+    ]
+
+    export_dir = export_root / experiment["name"]
+
+    if args.max_episodes_per_experiment is not None:
         callbacks.append(
-            CheckpointCallback(
-                save_freq=(args.save_checkpoint_frequency // env.num_envs),
-                save_path=path_checkpoint,
-                name_prefix=args.experiment_name,
+            EpisodeLimitCallback(
+                args.max_episodes_per_experiment,
+                str(export_dir),
+                experiment["name"],
             )
         )
 
-    if args.target_level is not None or args.export_level_interval is not None:
-        level_callback = LevelExportCallback(
-            export_dir=os.path.join(args.experiment_dir, "onnx_exports"),
-            target_level=args.target_level,
-            export_level_interval=args.export_level_interval,
+    if args.save_checkpoint_frequency:
+        checkpoint_dir = (
+            experiment_dir
+            / f"{args.experiment_name}_{experiment['name']}_checkpoints"
         )
-        callbacks.append(level_callback)
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-    learn_arguments = dict(
-        total_timesteps=args.timesteps,
-        tb_log_name=args.experiment_name,
-        callback=callbacks,
+        callbacks.append(
+            CheckpointCallback(
+                save_freq=max(
+                    args.save_checkpoint_frequency // env.num_envs,
+                    1
+                ),
+                save_path=str(checkpoint_dir),
+                name_prefix=experiment["name"],
+            )
+        )
+
+    if (
+        args.target_level is not None
+        or args.export_level_interval is not None
+    ):
+        callbacks.append(
+            LevelExportCallback(
+                str(export_dir),
+                target_level=args.target_level,
+                export_level_interval=args.export_level_interval,
+            )
+        )
+
+    return CallbackList(callbacks)
+
+
+# ============================================================
+# SALVAMENTO DO MODELO
+# ============================================================
+
+def save_experiment_model(model, experiment):
+    model_dir = experiment_dir / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.save_model_path:
+        model_path = pathlib.Path(args.save_model_path)
+    else:
+        model_path = model_dir / (
+            f"{args.experiment_name}_{experiment['index']}_"
+            f"{experiment['name']}.zip"
+        )
+
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    model.save(str(model_path))
+
+    print(f"[SAVE] Modelo salvo: {model_path}")
+
+
+# ============================================================
+# TREINAMENTO
+# ============================================================
+
+def train_experiment(experiment):
+    print("\n" + "=" * 60)
+    print(
+        f"EXPERIMENTO {experiment['index']}/3: "
+        f"{experiment['name']}"
+    )
+    print(f"Arquitetura: {experiment['description']}")
+    print("=" * 60)
+
+    marker_path = experiment_dir / "current_experiment.txt"
+    marker_path.write_text(
+        f"{experiment['index']}:{experiment['name']}",
+        encoding="utf-8"
     )
 
+    model_kwargs = {
+        "policy": POLICY_NAME,
+        "env": env,
+        "learning_rate": 0.0001,
+        "ent_coef": 0.005,
+        "n_steps": args.n_steps,
+        "batch_size": args.batch_size,
+        "n_epochs": args.n_epochs,
+        "gamma": 0.99,
+        "gae_lambda": 0.95,
+        "clip_range": 0.2,
+        "max_grad_norm": 0.5,
+        "verbose": 2,
+        "tensorboard_log": str(experiment_dir / "tensorboard"),
+        "seed": args.seed,
+    }
+
+    if experiment["policy_kwargs"] is not None:
+        model_kwargs["policy_kwargs"] = experiment["policy_kwargs"]
+
+    model = MetricsPPO(**model_kwargs)
+    callbacks = make_callbacks(experiment)
+
+    # Liga o callback de métricas diretamente ao PPO.
+    for callback in callbacks.callbacks:
+        if isinstance(callback, TrainingMetricsCallback):
+            model.metrics_callback = callback
+            break
+
+    if args.max_epochs_per_experiment is not None:
+        total_timesteps = (
+            args.max_epochs_per_experiment
+            * args.n_steps
+            * env.num_envs
+        )
+    else:
+        total_timesteps = sys.maxsize
+
+    print(f"[INFO] Timesteps: {total_timesteps}")
+    print(f"[INFO] n_steps: {args.n_steps}")
+    print(f"[INFO] n_epochs: {args.n_epochs}")
+    print(f"[INFO] batch_size: {args.batch_size}")
+
     try:
-        model.learn(**learn_arguments)
-    except (KeyboardInterrupt, ConnectionError, ConnectionResetError):
-        print("Training interrupted.")
+        model.learn(
+            total_timesteps=total_timesteps,
+            callback=callbacks,
+            tb_log_name=f"{args.experiment_name}_{experiment['name']}",
+            reset_num_timesteps=True,
+        )
+
+    except KeyboardInterrupt:
+        global STOP_REQUESTED
+        STOP_REQUESTED = True
+        print("[INFO] Treinamento interrompido pelo teclado.")
+
+    except (ConnectionError, ConnectionResetError) as error:
+        STOP_REQUESTED = True
+        print(f"[ERRO] Conexão com Godot interrompida: {error}")
+
     finally:
-        cleanup()
+        save_experiment_model(model, experiment)
+
+    return model
+
+
+# ============================================================
+# INFERÊNCIA
+# ============================================================
+
+def run_inference():
+    if not args.resume_model_path:
+        raise ValueError(
+            "O modo inference exige --resume_model_path."
+        )
+
+    model = PPO.load(args.resume_model_path, env=env)
+    obs = env.reset()
+
+    print("[INFO] Inferência iniciada. Use Ctrl+C para parar.")
+
+    try:
+        while True:
+            action, _ = model.predict(obs, deterministic=True)
+            obs, rewards, dones, infos = env.step(action)
+
+    except KeyboardInterrupt:
+        print("[INFO] Inferência interrompida.")
+
+
+# ============================================================
+# EXECUÇÃO PRINCIPAL
+# ============================================================
+
+def main():
+    global STOP_REQUESTED
+
+    try:
+        if args.inference:
+            run_inference()
+            return
+
+        if args.resume_model_path:
+            raise ValueError(
+                "Para comparar arquiteturas, inicie modelos novos. "
+                "Use --resume_model_path apenas com --inference."
+            )
+
+        if args.max_episodes_per_experiment is not None:
+            if args.max_episodes_per_experiment <= 0:
+                raise ValueError("O limite de episódios deve ser positivo.")
+
+        if args.max_epochs_per_experiment is not None:
+            if args.max_epochs_per_experiment <= 0:
+                raise ValueError("O limite de épocas deve ser positivo.")
+
+        if min(args.n_steps, args.n_epochs, args.batch_size) <= 0:
+            raise ValueError("n_steps, n_epochs e batch_size devem ser positivos.")
+
+        if (args.n_steps * env.num_envs) % args.batch_size != 0:
+            raise ValueError(
+                "n_steps * n_parallel deve ser divisível por batch_size."
+            )
+
+        if args.save_checkpoint_frequency is not None:
+            if args.save_checkpoint_frequency <= 0:
+                raise ValueError("A frequência de checkpoint deve ser positiva.")
+
+        # Cria os dois arquivos independentes.
+        create_csv(args.csv_path, TRAINING_COLUMNS)
+        create_csv(args.episode_csv_path, EPISODE_COLUMNS)
+
+        for experiment in EXPERIMENTS:
+            if STOP_REQUESTED:
+                break
+
+            model = train_experiment(experiment)
+            del model
+
+            if STOP_REQUESTED:
+                print("[INFO] Experimentos restantes cancelados.")
+                break
+
+        print("\n" + "=" * 60)
+        print("TREINAMENTO FINALIZADO")
+        print(f"Treinamento: {args.csv_path}")
+        print(f"Episódios:   {args.episode_csv_path}")
+        print("=" * 60)
+
+    finally:
+        print("[INFO] Fechando ambiente.")
+
+        try:
+            env.close()
+        except Exception as error:
+            print(f"[WARN] Erro ao fechar ambiente: {error}")
+
+
+if __name__ == "__main__":
+    main()

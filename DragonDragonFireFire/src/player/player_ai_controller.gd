@@ -8,7 +8,7 @@ extends AIController2D
 # CONFIGURAÇÕES GERAIS
 # ==================================================
 
-const OBSERVATION_SIZE: int = 23
+const OBSERVATION_SIZE: int = 28
 
 const MAX_LEVEL_TIME: float = 25.0
 const MAX_OBS_DISTANCE: float = 1000.0
@@ -16,6 +16,38 @@ const MAX_PLAYER_LIVES: float = 3.0
 const ENEMY_DIRECTION_DEADZONE: float = 12.0
 const SHOT_REWARD_CORRECT: float = 0.01
 const SHOT_COST_PER_SHOT: float = 0.02
+const MAX_EPISODES_PER_LEVEL: int = 10
+
+const PROJECTILE_PREDICTION_HORIZON: float = 1.5
+const PROJECTILE_DANGER_RADIUS: float = 28.0
+const PROJECTILE_MAX_SPEED: float = 500.0
+const TRAINING_STOP_SIGNAL_PATH := \
+    "C:/GodotProjects/DragonDragonFireFire/logs/stop_training.flag"
+const EXPERIMENT_MARKER_PATH := \
+	"C:/GodotProjects/DragonDragonFireFire/logs/sb3/current_experiment.txt"
+
+var current_experiment_id: String = ""
+	
+# ==================================================
+# APRENDIZADO POR ETAPAS (CURRICULUM LEARNING)
+# ==================================================
+
+const CURRICULUM_WINDOW: int = 10
+const CURRICULUM_REQUIRED_SUCCESSES: int = 7
+
+const CURRICULUM_APPROACH_TARGET: float = 100.0
+const CURRICULUM_FINAL_KILLS: int = 2
+
+var curriculum_stage: int = 1
+var episode_curriculum_stage: int = 1
+
+var curriculum_results: Array[bool] = []
+var curriculum_completed: bool = false
+
+var episode_approach_distance: float = 0.0
+
+# Recompensa terminal aguardando ser entregue ao PPO.
+var terminal_reward_pending: float = 0.0
 
 # ==================================================
 # RECOMPENSAS
@@ -118,6 +150,7 @@ var timeout_recorded: bool = false
 
 var episode_movement_distance: float = 0.0
 var last_player_position: Vector2 = Vector2.ZERO
+var pending_shots_reward: int = 0
 
 # ==================================================
 # MÉTRICAS DO TREINAMENTO
@@ -130,6 +163,7 @@ var episode_index: int = 0
 var episode_steps: int = 0
 var episode_elapsed: float = 0.0
 var episode_reward_sum: float = 0.0
+var current_episodes_per_level: int = 0
 
 var episode_score_gained: int = 0
 var episode_shots: int = 0
@@ -150,119 +184,340 @@ var episode_enemy_hits: int = 0
 var episode_enemy_kills: int = 0
 var episode_items_collected: int = 0
 
-func finish_episode(reason: String = "unknown") -> void:
-	if episode_finished:
-		print("[PlayerAIController] Episódio já finalizado, não salvando no csv.")
+const ENEMY_APPROACH_REWARD_SCALE: float = 0.25
+const MAX_ENEMY_DISTANCE_DELTA_PER_STEP: float = 20.0
+
+var previous_enemy_id: int = 0
+var previous_enemy_distance: float = -1.0
+
+
+func _update_enemy_approach_reward(root_scene: Node) -> float:
+
+	if not is_instance_valid(player) or not is_instance_valid(root_scene):
+		return 0.0
+
+	var enemies := _find_nodes_of_class(root_scene, "Enemy")
+
+	var nearest_enemy: Node2D = null
+	var nearest_distance: float = INF
+
+	for enemy in enemies:
+
+		if not is_instance_valid(enemy):
+			continue
+
+		if enemy.is_queued_for_deletion() or not enemy is Node2D:
+			continue
+
+		var distance := player.global_position.distance_to(
+			enemy.global_position
+		)
+
+		if distance < nearest_distance:
+			nearest_distance = distance
+			nearest_enemy = enemy
+
+	if not is_instance_valid(nearest_enemy):
+		previous_enemy_id = 0
+		previous_enemy_distance = -1.0
+		return 0.0
+
+	var current_enemy_id := nearest_enemy.get_instance_id()
+
+	if current_enemy_id != previous_enemy_id:
+
+		previous_enemy_id = current_enemy_id
+		previous_enemy_distance = nearest_distance
+
+		return 0.0
+
+	if previous_enemy_distance < 0.0:
+
+		previous_enemy_distance = nearest_distance
+		return 0.0
+
+	var distance_delta := previous_enemy_distance - nearest_distance
+
+	previous_enemy_distance = nearest_distance
+
+	distance_delta = clampf(
+		distance_delta,
+		-MAX_ENEMY_DISTANCE_DELTA_PER_STEP,
+		MAX_ENEMY_DISTANCE_DELTA_PER_STEP
+	)
+
+	# Registra apenas aproximações positivas.
+	if distance_delta > 0.0:
+		episode_approach_distance += distance_delta
+
+	return (
+		distance_delta / MAX_OBS_DISTANCE
+	) * _get_curriculum_approach_scale()
+
+
+func _sync_experiment_counter() -> void:
+
+	if not FileAccess.file_exists(EXPERIMENT_MARKER_PATH):
 		return
+
+	var file := FileAccess.open(
+		EXPERIMENT_MARKER_PATH,
+		FileAccess.READ
+	)
+
+	if file == null:
+		push_warning("[AI] Não foi possível ler o identificador do experimento.")
+		return
+
+	var new_experiment_id := file.get_as_text().strip_edges()
+	file.close()
+
+	if new_experiment_id.is_empty():
+		return
+
+	# Só zera quando detectar uma arquitetura diferente.
+	if new_experiment_id != current_experiment_id:
+
+		current_experiment_id = new_experiment_id
+		episode_index = 0
+
+		print(
+			"[AI] Novo experimento detectado: ",
+			current_experiment_id,
+			" | Contador de episódios zerado."
+		)
+
+
+func request_training_stop() -> void:
+
+	var directory := TRAINING_STOP_SIGNAL_PATH.get_base_dir()
+
+	DirAccess.make_dir_recursive_absolute(directory)
+
+	var file := FileAccess.open(
+		TRAINING_STOP_SIGNAL_PATH,
+		FileAccess.WRITE
+	)
+
+	if file == null:
+		push_error(
+            "[PlayerAIController] Não foi possível criar o sinal de parada. Erro: "
+			+ str(FileAccess.get_open_error())
+		)
+		return
+
+	file.store_string("stop")
+	file.close()
+
+	print(
+        "[PlayerAIController] Limite de episódios por fase atingido. "
+		+ "Solicitação de parada enviada ao Python."
+	)
+
+
+# ==================================================
+# CONTROLE DO CURRÍCULO
+# ==================================================
+
+func _get_curriculum_event_multiplier() -> float:
+	if curriculum_stage <= 2:
+		return 0.25
+
+	return 1.0
+
+
+func _get_curriculum_approach_scale() -> float:
+	match curriculum_stage:
+		1:
+			return 0.0
+
+		2, 3:
+			return 0.25
+
+		4:
+			return 0.15
+
+		_:
+			return 0.0
+
+
+func _get_curriculum_shot_cost() -> float:
+	match curriculum_stage:
+		1, 2:
+			return 0.0
+
+		3:
+			return 0.002
+
+		4:
+			return 0.005
+
+		_:
+			return 0.0
+
+
+func _is_curriculum_episode_success(reason: String) -> bool:
+
+	match episode_curriculum_stage:
+
+		# ETAPA 1: sobreviver até o tempo acabar.
+		1:
+			return reason == "timeout"
+
+		# ETAPA 2: sobreviver e se aproximar dos inimigos.
+		2:
+			return (
+				reason == "timeout"
+				and episode_approach_distance >= CURRICULUM_APPROACH_TARGET
+			)
+
+		# ETAPA 3: eliminar pelo menos um inimigo.
+		3:
+			return episode_enemy_kills >= 1
+
+		# ETAPA 4: combinar sobrevivência, aproximação e combate.
+		4:
+			return (
+				reason == "timeout"
+				and episode_enemy_kills >= CURRICULUM_FINAL_KILLS
+				and episode_approach_distance >= CURRICULUM_APPROACH_TARGET
+			)
+
+		_:
+			return false
+
+
+func _update_curriculum(reason: String) -> void:
+
+	if curriculum_completed:
+		return
+
+	var success := _is_curriculum_episode_success(reason)
+
+	curriculum_results.append(success)
+
+	if curriculum_results.size() > CURRICULUM_WINDOW:
+		curriculum_results.pop_front()
+
+	var successes := 0
+
+	for result in curriculum_results:
+		if result:
+			successes += 1
+
+	print(
+		"[CURRICULUM] Etapa %d: %d/%d sucessos."
+		% [
+			episode_curriculum_stage,
+			successes,
+			curriculum_results.size()
+		]
+	)
+
+	# Aguarda uma janela completa de episódios.
+	if curriculum_results.size() < CURRICULUM_WINDOW:
+		return
+
+	# Não avançou: continua treinando na etapa atual.
+	if successes < CURRICULUM_REQUIRED_SUCCESSES:
+		print("[CURRICULUM] Mantendo etapa atual.")
+		return
+
+	# Avança para a próxima etapa.
+	if curriculum_stage < 4:
+
+		curriculum_stage += 1
+		curriculum_results.clear()
+
+		print(
+			"[CURRICULUM] AVANÇO! Nova etapa: ",
+			curriculum_stage
+		)
+
+	else:
+
+		curriculum_completed = true
+
+		print(
+			"[CURRICULUM] Etapa final dominada. Treinamento concluído."
+		)
+
+		request_training_stop()
+
+
+func finish_episode(reason: String = "unknown") -> void:
+
+	if episode_finished:
+		print("[PlayerAIController] Episódio já finalizado.")
+		return
+
+	# Detecta se o Python iniciou outro experimento.
+	_sync_experiment_counter()
+
+	# Conta este episódio como concluído.
+	episode_index += 1
 
 	episode_finished = true
 	episode_end_reason = reason
 
-	episode_reward_sum += pending_event_reward
+	var event_multiplier := _get_curriculum_event_multiplier()
+
+	# Eventos que ainda não foram entregues pelo get_reward().
+	var unclaimed_events := pending_event_reward * event_multiplier
+
 	pending_event_reward = 0.0
 
+	var terminal_reward := unclaimed_events
+
 	match reason:
+
 		"death":
-			episode_reward_sum -= DEATH_PENALTY
+
+			terminal_reward -= DEATH_PENALTY
 
 			if episode_deaths == 0:
 				episode_deaths += 1
 
+			consecutive_levels_passed = 0
+
 		"timeout":
-			episode_reward_sum -= TIMEOUT_PENALTY
 
-	_save_episode_metrics()
+			# Na etapa 3, também incentiva o combate.
+			if episode_curriculum_stage == 3:
 
-	print("[PlayerAIController] Episódio finalizado: ", reason)
+				if episode_enemy_kills >= 1:
+					terminal_reward += 0.5
+				else:
+					terminal_reward -= 0.5
+
+		_:
+			pass
+
+	# Bônus por cumprir o objetivo da etapa.
+	if _is_curriculum_episode_success(reason):
+		terminal_reward += 1.0
+
+	terminal_reward_pending += terminal_reward
+	episode_reward_sum += terminal_reward
+
+	current_episodes_per_level += 1
+
+	# Atualiza o currículo após avaliar o episódio.
+	_update_curriculum(reason)
+
+	get_info()
+
+	print(
+		"[PlayerAIController] Episódio finalizado: ",
+		reason,
+		" | Recompensa terminal: ",
+		terminal_reward
+	)
 
 
 func get_done() -> bool:
 	return episode_finished
 
-# ==================================================
-# CSV
-# ==================================================
-
-func _get_metrics_path() -> String:
-	if not metrics_path.is_empty():
-		return metrics_path
-
-	var project_dir := ProjectSettings.globalize_path("res://")
-	var metrics_dir := project_dir.path_join("../../python").simplify_path()
-
-	var error := DirAccess.make_dir_recursive_absolute(metrics_dir)
-
-	if error != OK and error != ERR_ALREADY_EXISTS:
-		push_error("Não foi possível criar a pasta: " + metrics_dir)
-		return ""
-
-	metrics_path = metrics_dir.path_join("training_metrics.csv")
-	print("[TRAINING] CSV: ", metrics_path)
-
-	return metrics_path
-
-
-
-func _save_episode_metrics() -> void:
-	var path := _get_metrics_path()
-
-	if path.is_empty():
-		return
-
-	var file: FileAccess
-
-	if FileAccess.file_exists(path):
-		file = FileAccess.open(path, FileAccess.READ_WRITE)
-
-		if file != null:
-			file.seek_end()
-	else:
-		file = FileAccess.open(path, FileAccess.WRITE)
-
-	if file == null:
-		push_error("Erro ao abrir CSV: " + path)
-		return
-
-	if file.get_length() == 0:
-		file.store_line(
-			"episode,global_step,steps,duration,reward_total," +
-			"end_reason,start_stage,end_stage,levels_passed," +
-			"score_gained,shots,deaths,enemy_hits,enemy_kills," +
-			"items_collected,stuck_seconds,consecutive_levels," +
-			"best_consecutive_levels,movement_distance"
-		)
-
-	var line := "%d,%d,%d,%.4f,%.6f,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.4f,%d,%d,%.2f" % [
-		episode_index,
-		global_step,
-		episode_steps,
-		episode_elapsed,
-		episode_reward_sum,
-		episode_end_reason,
-		episode_start_stage,
-		GameState.current_stage,
-		episode_levels_passed,
-		episode_score_gained,
-		episode_shots,
-		episode_deaths,
-		episode_enemy_hits,
-		episode_enemy_kills,
-		episode_items_collected,
-		episode_stuck_seconds,
-		consecutive_levels_passed,
-		best_consecutive_levels,
-		episode_movement_distance
-	]
-
-	file.store_line(line)
-	file.flush()
-	file.close()
-
-	print(
-		"[TRAINING] Episódio %d salvo no CSV. Recompensa: %.3f | Motivo: %s"
-		% [episode_index, episode_reward_sum, episode_end_reason]
-	)
-	
 
 # ==================================================
 # JOGADOR
@@ -441,6 +696,31 @@ func _apply_stuck_recovery() -> void:
 # OBSERVAÇÕES
 # ==================================================
 
+
+func _get_projectile_velocity(projectile: Node2D) -> Vector2:
+
+	if not is_instance_valid(projectile):
+		return Vector2.ZERO
+
+	for property_info in projectile.get_property_list():
+
+		var property_name: String = property_info.get("name", "")
+
+		if property_name == "velocity":
+			var value: Variant = projectile.get("velocity")
+
+			if value is Vector2:
+				return value
+
+		if property_name == "linear_velocity":
+			var value: Variant = projectile.get("linear_velocity")
+
+			if value is Vector2:
+				return value
+
+	return Vector2.ZERO
+
+
 func get_obs() -> Dictionary:
 
 	player = _get_player_safely()
@@ -538,32 +818,138 @@ func get_obs() -> Dictionary:
 		obs.append_array([0.0, 0.0, 0.0, 0.0, 0.0])
 
 	# 4. PROJÉTIL MAIS PRÓXIMO (3)
-
-	var projectiles := _find_nodes_in_group_or_name(
+	var projectiles := _find_nodes_of_class(
 		root_scene,
-        "projectiles"
+	    "ShooterProjectile"
 	)
 
 	projectiles = projectiles.filter(func(p):
-		return is_instance_valid(p) and p is Node2D
+		return is_instance_valid(p) \
+			and p is Node2D \
+			and not p.is_queued_for_deletion()
 	)
 
-	projectiles.sort_custom(func(a, b):
-		return player.global_position.distance_squared_to(a.global_position) \
-			< player.global_position.distance_squared_to(b.global_position)
-	)
+	var best_projectile: Node2D = null
+	var best_time: float = INF
+	var best_distance: float = INF
+	var best_relative_position := Vector2.ZERO
+	var best_relative_velocity := Vector2.ZERO
+	var best_closest_distance: float = 0.0
+	var best_is_dangerous: bool = false
 
-	if not projectiles.is_empty():
+	for projectile in projectiles:
 
-		var projectile: Node2D = projectiles[0]
-		var rel: Vector2 = projectile.global_position - player.global_position
+		var relative_position: Vector2 = (
+			projectile.global_position - player.global_position
+		)
 
-		obs.append(clampf(rel.x / MAX_OBS_DISTANCE, -1.0, 1.0))
-		obs.append(clampf(rel.y / MAX_OBS_DISTANCE, -1.0, 1.0))
+		var projectile_velocity := _get_projectile_velocity(projectile)
+
+		# Velocidade do projétil em relação ao jogador.
+		var relative_velocity: Vector2 = (
+			projectile_velocity - player.velocity
+		)
+
+		var velocity_squared := relative_velocity.length_squared()
+
+		var time_to_closest := PROJECTILE_PREDICTION_HORIZON
+
+		if velocity_squared > 0.001:
+			time_to_closest = clampf(
+				-relative_position.dot(relative_velocity) / velocity_squared,
+				0.0,
+				PROJECTILE_PREDICTION_HORIZON
+			)
+
+		# Posição prevista do projétil no momento de maior aproximação.
+		var closest_position := (
+			relative_position + relative_velocity * time_to_closest
+		)
+
+		var closest_distance := closest_position.length()
+
+		var is_dangerous := (
+			closest_distance <= PROJECTILE_DANGER_RADIUS
+			and time_to_closest < PROJECTILE_PREDICTION_HORIZON
+		)
+
+		var current_distance := relative_position.length()
+
+		# Prioriza ameaças previstas.
+		# Se nenhuma ameaça foi encontrada, mantém o projétil mais próximo.
+		var should_select := false
+
+		if best_projectile == null:
+			should_select = true
+
+		elif is_dangerous and not best_is_dangerous:
+			should_select = true
+
+		elif is_dangerous == best_is_dangerous:
+
+			if is_dangerous:
+				should_select = time_to_closest < best_time
+			else:
+				should_select = current_distance < best_distance
+
+		if should_select:
+			best_projectile = projectile
+			best_time = time_to_closest
+			best_distance = current_distance
+			best_relative_position = relative_position
+			best_relative_velocity = relative_velocity
+			best_closest_distance = closest_distance
+			best_is_dangerous = is_dangerous
+
+
+	if is_instance_valid(best_projectile):
+
+		obs.append(clampf(
+			best_relative_position.x / MAX_OBS_DISTANCE,
+			-1.0,
+			1.0
+		))
+
+		obs.append(clampf(
+			best_relative_position.y / MAX_OBS_DISTANCE,
+			-1.0,
+			1.0
+		))
+
+		obs.append(clampf(
+			best_relative_velocity.x / PROJECTILE_MAX_SPEED,
+			-1.0,
+			1.0
+		))
+
+		obs.append(clampf(
+			best_relative_velocity.y / PROJECTILE_MAX_SPEED,
+			-1.0,
+			1.0
+		))
+
+		obs.append(clampf(
+			best_time / PROJECTILE_PREDICTION_HORIZON,
+			0.0,
+			1.0
+		))
+
+		obs.append(clampf(
+			best_closest_distance / MAX_OBS_DISTANCE,
+			0.0,
+			1.0
+		))
+
+		obs.append(1.0 if best_is_dangerous else 0.0)
 		obs.append(1.0)
 
 	else:
-		obs.append_array([0.0, 0.0, 0.0])
+		obs.append_array([
+			0.0, 0.0,
+			0.0, 0.0,
+			1.0, 1.0,
+			0.0, 0.0
+		])
 
 	# 5. ITEM MAIS PRÓXIMO (3)
 
@@ -754,17 +1140,15 @@ func _get_shot_direction_reward() -> float:
 
 func register_shot() -> void:
 	episode_shots += 1
+	pending_shots_reward += 1
 
 
 func _update_shot_reward(new_shots: int) -> float:
+
 	if new_shots <= 0:
 		return 0.0
 
-	var reward := -SHOT_COST_PER_SHOT * float(new_shots)
-
-	reward += _get_shot_direction_reward()
-
-	return reward
+	return -_get_curriculum_shot_cost() * float(new_shots)
 
 
 # ==================================================
@@ -780,6 +1164,7 @@ func _update_level_metrics() -> float:
 		var passed := current_stage - last_observed_stage
 
 		episode_levels_passed += passed
+		current_episodes_per_level = 0
 		consecutive_levels_passed += passed
 
 		best_consecutive_levels = maxi(
@@ -888,11 +1273,17 @@ func _update_idle_penalty(delta: float) -> float:
 # ==================================================
 
 func get_reward() -> float:
-	
+
+	# Entrega a recompensa terminal uma única vez.
 	if episode_finished:
-		return 0.0
+
+		var final_reward := terminal_reward_pending
+		terminal_reward_pending = 0.0
+
+		return final_reward
 
 	var should_emit_timeout := false
+
 	player = _get_player_safely()
 
 	if not is_instance_valid(player):
@@ -908,7 +1299,11 @@ func get_reward() -> float:
 	# 1. EVENTOS
 	# ----------------------------------------------
 
-	reward += pending_event_reward
+	reward += (
+		pending_event_reward
+		* _get_curriculum_event_multiplier()
+	)
+
 	pending_event_reward = 0.0
 
 	# ----------------------------------------------
@@ -932,7 +1327,10 @@ func get_reward() -> float:
 	# 4. DISPAROS
 	# ----------------------------------------------
 
-	reward += _update_shot_reward(episode_shots)
+	var new_shots := pending_shots_reward
+	pending_shots_reward = 0
+
+	reward += _update_shot_reward(new_shots)
 
 	# ----------------------------------------------
 	# 5. DETECÇÃO DE AGENTE PRESO
@@ -980,23 +1378,35 @@ func get_reward() -> float:
 
 		if not death_recorded:
 
-			reward -= DEATH_PENALTY
-
 			episode_deaths += 1
 			consecutive_levels_passed = 0
 
 			death_recorded = true
+
+			# A penalidade é aplicada em finish_episode().
+			# Não subtrair DEATH_PENALTY novamente aqui.
 
 	# ----------------------------------------------
 	# 10. TEMPO ESGOTADO
 	# ----------------------------------------------
 
 	if GameState.time_left <= 0.0 and not timeout_recorded:
+
 		timeout_recorded = true
 		should_emit_timeout = true
 
 	# ----------------------------------------------
-	# 11. MÉTRICAS
+	# 11. APROXIMAÇÃO DOS INIMIGOS
+	# ----------------------------------------------
+
+	var root_scene := get_tree().current_scene
+
+	if is_instance_valid(root_scene):
+
+		reward += _update_enemy_approach_reward(root_scene)
+
+	# ----------------------------------------------
+	# 12. MÉTRICAS
 	# ----------------------------------------------
 
 	episode_steps += 1
@@ -1004,7 +1414,7 @@ func get_reward() -> float:
 	episode_reward_sum += reward
 
 	global_step += 1
-	
+
 	if should_emit_timeout:
 		Signals.time_over.emit()
 
@@ -1017,9 +1427,9 @@ func get_reward() -> float:
 
 func reset() -> void:
 
+	_sync_experiment_counter()
 	player = _get_player_safely()
 
-	episode_index += 1
 	stuck_timer = 0.0
 	stuck_anchor_position = Vector2.ZERO
 	is_stuck = false
@@ -1030,10 +1440,13 @@ func reset() -> void:
 	episode_movement_distance = 0.0
 
 	if is_instance_valid(player):
+
 		last_shots_fired = player.ai_shots_fired_total
 		last_player_position = player.global_position
 		stuck_anchor_position = player.global_position
+
 	else:
+
 		last_shots_fired = 0
 		last_player_position = Vector2.ZERO
 		stuck_anchor_position = Vector2.ZERO
@@ -1045,18 +1458,36 @@ func reset() -> void:
 	episode_steps = 0
 	episode_elapsed = 0.0
 	episode_reward_sum = 0.0
+
 	episode_finished = false
 	episode_end_reason = ""
+
 	episode_enemy_hits = 0
 	episode_enemy_kills = 0
 	episode_items_collected = 0
 
 	episode_score_gained = 0
+	pending_shots_reward = 0
 	episode_shots = 0
 	episode_deaths = 0
 	episode_stuck_seconds = 0.0
 
 	episode_levels_passed = 0
+
+	# ----------------------------------------------
+	# CURRÍCULO
+	# ----------------------------------------------
+
+	# Guarda a etapa em que este episódio começou.
+	episode_curriculum_stage = curriculum_stage
+
+	episode_approach_distance = 0.0
+
+	# Não apaga o progresso geral do currículo.
+	terminal_reward_pending = 0.0
+
+	previous_enemy_id = 0
+	previous_enemy_distance = -1.0
 
 	# ----------------------------------------------
 	# RECOMPENSAS E ESTADOS
@@ -1091,7 +1522,10 @@ func reset() -> void:
 
 		last_shots_fired = 0
 
-	print("[AI] Reset das métricas do episódio.")
+	print(
+		"[AI] Reset. Etapa do currículo: ",
+		episode_curriculum_stage
+	)
 
 
 # ==================================================
@@ -1285,7 +1719,31 @@ func _tile_has_collision(
 # ==================================================
 
 func get_info() -> Dictionary:
+	# Só envia os dados quando o episódio realmente terminou.
+	if not episode_finished:
+		return {}
 
 	return {
-		"level": GameState.current_stage
+		"level": GameState.current_stage,
+		"episode_metrics": {
+			"episode": episode_index,
+			"global_step": global_step,
+			"steps": episode_steps,
+			"duration": episode_elapsed,
+			"reward_total": episode_reward_sum,
+			"end_reason": episode_end_reason,
+			"start_stage": episode_start_stage,
+			"end_stage": GameState.current_stage,
+			"levels_passed": episode_levels_passed,
+			"score_gained": episode_score_gained,
+			"shots": episode_shots,
+			"deaths": episode_deaths,
+			"enemy_hits": episode_enemy_hits,
+			"enemy_kills": episode_enemy_kills,
+			"items_collected": episode_items_collected,
+			"stuck_seconds": episode_stuck_seconds,
+			"consecutive_levels": consecutive_levels_passed,
+			"best_consecutive_levels": best_consecutive_levels,
+			"movement_distance": episode_movement_distance
+		}
 	}

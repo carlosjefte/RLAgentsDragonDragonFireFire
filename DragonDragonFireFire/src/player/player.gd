@@ -97,7 +97,6 @@ var is_stuck: bool = false
 @onready var initial_position: Vector2 = global_position
 @onready var controller = $AIController2D
 
-
 # ==================================================
 # CICLO DE VIDA
 # ==================================================
@@ -144,7 +143,6 @@ func _physics_process(delta: float) -> void:
 
 	Teleport.handle_teleport(self)
 	_check_environmental_death()
-
 
 # ==================================================
 # ENTRADAS E BUFFER DE COMANDOS
